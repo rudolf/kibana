@@ -63,8 +63,12 @@ export class Membership {
     };
     await client.index({ index: STATE_INDEX, id: nodeId(instanceId), document });
     const now = clock.monotonic();
+    // Regaining liveness is a re-join: wait one interval so peers' fresh heartbeats show up in
+    // the view before claiming keys (else every node recovering from ES 429s claims every key).
+    if (!this.isSelfAlive()) {
+      this.firstAck = now;
+    }
     this.lastAck = now;
-    this.firstAck ??= now;
   }
 
   /** Reads all node docs. On failure the previous view is kept and nobody ages. */

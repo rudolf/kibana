@@ -21,11 +21,14 @@ import { DurableRuntime, type DurableSubscription } from '../src/durable/durable
 
 export const TOPIC = 'orders';
 
-/** Scaled-down timings; ES refreshes every 1s, which bounds how fast views converge. */
+/**
+ * Scaled-down timings. ES refreshes every 1s, so the heartbeat interval stays above it (as 10s is
+ * in production); otherwise views cannot converge within one interval.
+ */
 export const FAST_TIMINGS: DurableTimings = {
-  heartbeatInterval: 500,
-  selfLivenessTimeout: 1_000,
-  peerLivenessTimeout: 3_000,
+  heartbeatInterval: 1_500,
+  selfLivenessTimeout: 3_000,
+  peerLivenessTimeout: 4_500,
   staleDocAge: 60_000,
   longPollTimeout: 2_000,
   minCycleInterval: 100,
