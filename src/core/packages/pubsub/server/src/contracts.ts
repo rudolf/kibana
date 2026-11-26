@@ -100,7 +100,8 @@ export type PubSubDelivery = 'in-process' | 'durable' | 'broadcast';
  *
  * - `retention`: events in `fromSeqNo..toSeqNo` were deleted by retention before the consumer handled them.
  * - `log_replaced`: the event index was replaced; events after `fromSeqNo` of the old log are lost.
- * - `checkpoint_regression`: Elasticsearch lost acknowledged writes; events up to `toSeqNo` are skipped.
+ * - `checkpoint_regression`: Elasticsearch lost acknowledged writes in `fromSeqNo..toSeqNo` (events
+ *   the consumer may already have handled); the consumer continues from the log's current end.
  * - `state_lost`: the consumer position was lost; the consumer restarts at the newest event.
  *
  * @public

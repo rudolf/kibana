@@ -133,7 +133,12 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       });
 
     this.phase = 'started';
-    this.durable = this.startDurable(deps);
+    this.durable = this.startDurable(deps).catch((error) => {
+      this.logger.error(
+        `Durable pubsub failed to start: ${error instanceof Error ? error.message : error}`
+      );
+      return undefined;
+    });
 
     return {
       publish: (pluginId, topic, init) => this.publish(pluginId, topic, init),
