@@ -675,3 +675,46 @@ describe('JSON round-trip check', () => {
     expect(received[0].data).toEqual({ secret: 'prod', createdAt: '1970-01-01T00:00:00.000Z' });
   });
 });
+
+describe('PubSubService durable options', () => {
+  const createService = () => new PubSubService(mockCoreContext.create());
+  const orders = defineTopic<OrdersSecretTopic>('orders');
+
+  it('rejects onHistoryLost on a non-durable subscription at setup', () => {
+    const setup = createService().setup();
+    expect(() =>
+      setup.subscribe(PLUGIN, orders, {
+        consumer: 'sync',
+        handler: () => {},
+        onHistoryLost: () => {},
+      })
+    ).toThrow(/needs durable delivery/);
+  });
+
+  it.each(['durable', 'broadcast'] as const)(
+    'rejects %s delivery on a non-durable topic at start',
+    (delivery) => {
+      const service = createService();
+      const setup = service.setup();
+      setup.registerTopic(PLUGIN, orders);
+      setup.subscribe(PLUGIN, orders, { consumer: 'sync', handler: () => {}, delivery });
+      expect(() => service.start()).toThrow(/is not durable/);
+    }
+  );
+
+  it('rejects publishing on a durable topic when durable pubsub is disabled (kill switch)', async () => {
+    const service = createService();
+    const setup = service.setup();
+    setup.registerTopic(PLUGIN, orders, { durable: true });
+    const handler = jest.fn();
+    setup.subscribe(PLUGIN, orders, { consumer: 'local', handler });
+    setup.subscribe(PLUGIN, orders, { consumer: 'durable', handler, delivery: 'durable' });
+    const { publish } = service.start();
+
+    await expect(publish(PLUGIN, orders, { id: nextId(), data: { secret: 's' } })).rejects.toThrow(
+      /durable pubsub is not available/
+    );
+    await flushDispatch();
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
