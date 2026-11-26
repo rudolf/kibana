@@ -43,8 +43,8 @@ export interface ConsumerLoopOptions {
   readonly owns: (key: string) => boolean;
 }
 
+/** Keys sharing a start position share one sub-search, whatever their topics. */
 interface Group {
-  readonly topic: string;
   readonly from: number;
   readonly keys: ConsumerKey[];
 }
@@ -82,6 +82,8 @@ export class ConsumerLoop {
   private pausedUntil = -Infinity;
   private errors = 0;
   private hint: number | undefined;
+  private readonly pendingCommits = new Set<ConsumerKey>();
+  private flushing: Promise<void> | undefined;
 
   constructor(private readonly options: ConsumerLoopOptions) {
     const { client, logger, clock, timings } = options;
@@ -93,6 +95,7 @@ export class ConsumerLoop {
       stopSignal: this.stopController.signal,
       canRun: (key) => key.kind === 'broadcast' || options.owns(key.key),
       requeue: (item) => this.ready.push(item),
+      commit: (key) => this.commit(key),
       requestCycle: (delay) => this.requestCycle(delay),
     };
   }
@@ -172,12 +175,40 @@ export class ConsumerLoop {
   /** Stores in-memory advances: all of them when `force`, else those older than the lazy interval. */
   public async persist(force = false): Promise<void> {
     const now = this.options.clock.monotonic();
-    const due = this.options.keys.filter(
-      (k) =>
-        k.kind === 'durable' &&
-        k.uuid !== undefined &&
-        k.position > k.persisted &&
-        (force || (!k.busy && now - k.persistedAt >= this.options.timings.lazyPersistInterval))
+    const { lazyPersistInterval } = this.options.timings;
+    await this.persistKeys(
+      this.options.keys.filter(
+        (k) => force || (!k.busy && now - k.persistedAt >= lazyPersistInterval)
+      )
+    );
+  }
+
+  /** Commits after a drain; drains finishing together share one bulk request. */
+  private async commit(key: ConsumerKey): Promise<void> {
+    this.pendingCommits.add(key);
+    while (this.pendingCommits.has(key)) {
+      this.flushing ??= this.flushCommits().finally(() => {
+        this.flushing = undefined;
+      });
+      await this.flushing;
+    }
+  }
+
+  private async flushCommits(): Promise<void> {
+    await new Promise((resolve) => setImmediate(resolve));
+    while (this.pendingCommits.size > 0) {
+      const batch = [...this.pendingCommits];
+      this.pendingCommits.clear();
+      await this.persistKeys(batch).catch((error) => {
+        this.options.logger.warn(`Pubsub could not store positions: ${errorMessage(error)}`);
+      });
+    }
+  }
+
+  private async persistKeys(keys: readonly ConsumerKey[]): Promise<void> {
+    const now = this.options.clock.monotonic();
+    const due = keys.filter(
+      (k) => k.kind === 'durable' && k.uuid !== undefined && k.position > k.persisted
     );
     const positions = due.map((k) => ({ key: k.key, uuid: k.uuid as string, seqNo: k.position }));
     const failed = new Set(await advanceCursors(this.options.client, positions));
@@ -201,17 +232,16 @@ export class ConsumerLoop {
     const durable = candidates.filter((k) => k.kind === 'durable').map((k) => k.key);
     const { cursors, fence } = await readState(client, durable, uuid);
 
-    const groups = new Map<string, Group>();
+    const groups = new Map<number, Group>();
     for (const key of candidates) {
       const from =
         key.kind === 'durable'
           ? this.validateDurable(key, cursors.get(key.key), uuid, fence, checkpoint)
           : this.validateBroadcast(key, uuid, fence, checkpoint);
       if (from === undefined || from >= checkpoint) continue;
-      const id = `${key.topic}\n${from}`;
-      const group = groups.get(id) ?? { topic: key.topic, from, keys: [] };
+      const group = groups.get(from) ?? { from, keys: [] };
       group.keys.push(key);
-      groups.set(id, group);
+      groups.set(from, group);
     }
     await this.persist();
     this.pump();
@@ -222,7 +252,8 @@ export class ConsumerLoop {
 
   private async search(groups: Group[], uuid: string, checkpoint: number): Promise<void> {
     const { client } = this.options;
-    const searches = groups.flatMap(({ topic, from }) => {
+    const searches = groups.flatMap(({ keys, from }) => {
+      const topics = [...new Set(keys.map(({ topic }) => topic))];
       // `wait_for_checkpoints` is only read from msearch headers; the client types omit it.
       const header = {
         index: EVENTS_INDEX,
@@ -233,7 +264,10 @@ export class ConsumerLoop {
       const body = {
         query: {
           bool: {
-            filter: [{ term: { topic } }, { range: { _seq_no: { gt: from, lte: checkpoint } } }],
+            filter: [
+              { terms: { topic: topics } },
+              { range: { _seq_no: { gt: from, lte: checkpoint } } },
+            ],
           },
         },
         sort: [{ _seq_no: { order: 'asc' as const } }],
@@ -267,13 +301,17 @@ export class ConsumerLoop {
       const events = item.hits.hits.map((hit) =>
         toStoredEvent(hit._seq_no as number, hit._source as EventDoc)
       );
-      const scannedTo = events.length < PAGE_SIZE ? checkpoint : events[events.length - 1].seqNo;
+      // The page covers `(from, scannedTo]` for every topic in the group.
+      const short = events.length < PAGE_SIZE;
+      const scannedTo = short ? checkpoint : events[events.length - 1].seqNo;
+      if (!short) this.requestCycle();
       for (const key of group.keys) {
-        if (events.length === 0) {
+        const own = events.filter(({ topic }) => topic === key.topic);
+        if (own.length === 0) {
           key.position = Math.max(key.position, scannedTo);
         } else {
           key.busy = true;
-          this.ready.push({ type: 'events', key, uuid, events, scannedTo });
+          this.ready.push({ type: 'events', key, uuid, events: own, scannedTo, more: !short });
         }
       }
     });

@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { TestElasticsearchUtils } from '@kbn/core-test-helpers-kbn-server';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubEvent } from '@kbn/core-pubsub-server';
 import {
@@ -21,17 +20,18 @@ import {
   startEs,
   waitFor,
   type Delivery,
+  type TestEs,
   type TestNode,
 } from './helpers';
 
 describe('durable pubsub delivery', () => {
-  let es: TestElasticsearchUtils;
+  let es: TestEs;
   let client: ElasticsearchClient;
   let nodes: TestNode[] = [];
 
   beforeAll(async () => {
     es = await startEs();
-    client = es.es.getClient();
+    client = es.client;
   });
 
   afterAll(async () => {

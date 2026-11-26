@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { TestElasticsearchUtils } from '@kbn/core-test-helpers-kbn-server';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { durableKey } from '../src/durable/constants';
 import { rendezvousScore } from '../src/durable/membership';
@@ -24,6 +23,7 @@ import {
   TOPIC,
   waitFor,
   type Delivery,
+  type TestEs,
   type NodeOptions,
   type TestNode,
 } from './helpers';
@@ -38,7 +38,7 @@ const ownerOf = (consumer: string, names: readonly string[]): string => {
 const consumers = (n: number) => Array.from({ length: n }, (_, i) => `test.c${i}`);
 
 describe('durable pubsub ownership and failover', () => {
-  let es: TestElasticsearchUtils;
+  let es: TestEs;
   let client: ElasticsearchClient;
   let nodes: TestNode[] = [];
   let release: () => void = () => {};
@@ -48,7 +48,7 @@ describe('durable pubsub ownership and failover', () => {
 
   beforeAll(async () => {
     es = await startEs();
-    client = es.es.getClient();
+    client = es.client;
   });
 
   afterAll(async () => {

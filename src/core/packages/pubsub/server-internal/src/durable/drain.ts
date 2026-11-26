@@ -15,16 +15,10 @@ import type {
   PubSubHistoryLost,
   PubSubHistoryLostHandler,
 } from '@kbn/core-pubsub-server';
-import {
-  backoffDelay,
-  errorMessage,
-  PAGE_SIZE,
-  type Clock,
-  type DurableTimings,
-} from './constants';
+import { backoffDelay, errorMessage, type Clock, type DurableTimings } from './constants';
 import type { StoredEvent } from './event_store';
 import { invokeWithTimeout } from './invoke';
-import { advanceCursors, recordRetry } from './state_store';
+import { recordRetry } from './state_store';
 
 export type DeliveryHandler = (
   event: PubSubEvent<unknown>,
@@ -65,6 +59,8 @@ export type WorkItem =
       readonly events: readonly StoredEvent[];
       /** Position reached once all `events` are handled (the checkpoint for a short page). */
       readonly scannedTo: number;
+      /** The search page was full: more events may follow `scannedTo`. */
+      readonly more: boolean;
     }
   | {
       readonly type: 'lost';
@@ -83,6 +79,8 @@ export interface DrainContext {
   /** Whether a handler for `key` may start now (alive and still the owner). */
   canRun(key: ConsumerKey): boolean;
   requeue(item: WorkItem): void;
+  /** Stores `key.position` (batched with other keys); never throws. */
+  commit(key: ConsumerKey): Promise<void>;
   requestCycle(delay?: number): void;
 }
 
@@ -105,23 +103,6 @@ const fail = (ctx: DrainContext, key: ConsumerKey, what: string, error: string):
   ctx.requestCycle(delay);
 };
 
-/** Persists `key.position` if it is ahead of the stored cursor. */
-export const commit = async (ctx: DrainContext, key: ConsumerKey, uuid: string): Promise<void> => {
-  if (key.kind !== 'durable' || key.uuid !== uuid || key.position <= key.persisted) {
-    return;
-  }
-  const position = key.position;
-  try {
-    const failed = await advanceCursors(ctx.client, [{ key: key.key, uuid, seqNo: position }]);
-    if (failed.length === 0) {
-      key.persisted = Math.max(key.persisted, position);
-      key.persistedAt = ctx.clock.monotonic();
-    }
-  } catch (error) {
-    ctx.logger.warn(`Pubsub could not store the position of "${key.key}": ${errorMessage(error)}`);
-  }
-};
-
 const drainEvents = async (
   ctx: DrainContext,
   item: Extract<WorkItem, { type: 'events' }>
@@ -134,7 +115,7 @@ const drainEvents = async (
       break;
     }
     if (index > 0 && ctx.clock.monotonic() - started > ctx.timings.drainBudget) {
-      await commit(ctx, key, uuid);
+      await ctx.commit(key);
       ctx.requeue({ ...item, events: events.slice(index) });
       return true;
     }
@@ -171,8 +152,8 @@ const drainEvents = async (
   if (index === events.length && key.uuid === uuid) {
     key.position = Math.max(key.position, scannedTo);
   }
-  await commit(ctx, key, uuid);
-  if (index === events.length && events.length >= PAGE_SIZE) {
+  await ctx.commit(key);
+  if (index === events.length && item.more) {
     ctx.requestCycle();
   }
   return false;

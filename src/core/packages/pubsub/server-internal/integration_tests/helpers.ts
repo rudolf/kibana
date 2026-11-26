@@ -7,7 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { createTestServers, type TestElasticsearchUtils } from '@kbn/core-test-helpers-kbn-server';
+import { createTestEsCluster } from '@kbn/test-es-server';
+import { ToolingLog } from '@kbn/tooling-log';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubEvent, PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { loggerMock, type MockedLogger } from '@kbn/logging-mocks';
@@ -18,6 +19,9 @@ import {
   type DurableTimings,
 } from '../src/durable/constants';
 import { DurableRuntime, type DurableSubscription } from '../src/durable/durable_runtime';
+
+// Starting Elasticsearch takes a while; each test then runs for seconds.
+jest.setTimeout(10 * 60_000);
 
 export const TOPIC = 'orders';
 
@@ -47,12 +51,19 @@ export const FAST_TIMINGS: DurableTimings = {
   shutdownGrace: 300,
 };
 
-export const startEs = async (): Promise<TestElasticsearchUtils> => {
-  const { startES } = createTestServers({
-    adjustTimeout: (t: number) => jest.setTimeout(t),
-    settings: { es: { license: 'basic' } },
+export interface TestEs {
+  readonly client: ElasticsearchClient;
+  stop(): Promise<void>;
+}
+
+/** Elasticsearch alone, without Kibana: the runtime only needs a client. */
+export const startEs = async (): Promise<TestEs> => {
+  const es = createTestEsCluster({
+    license: 'basic',
+    log: new ToolingLog({ level: 'warning', writeTo: process.stdout }),
   });
-  return startES();
+  await es.start();
+  return { client: es.getClient(), stop: () => es.cleanup() };
 };
 
 export const deleteIndices = async (client: ElasticsearchClient): Promise<void> => {
@@ -82,6 +93,11 @@ export const instrument = (
         if (typeof value === 'function') {
           return (...args: unknown[]) => {
             calls.set(name, (calls.get(name) ?? 0) + 1);
+            const searches = (args[0] as { searches?: unknown[] } | undefined)?.searches;
+            if (name === 'fleet.msearch' && searches) {
+              const key = 'fleet.msearch:sub-searches';
+              calls.set(key, (calls.get(key) ?? 0) + searches.length / 2);
+            }
             if (faults.killed || faults.fail?.(name)) {
               return Promise.reject(tooManyRequests(name));
             }
@@ -202,11 +218,11 @@ export const publish = (
   });
 
 export const waitFor = async (
-  condition: () => boolean,
+  condition: () => boolean | Promise<boolean>,
   { timeout = 30_000, message = 'condition' } = {}
 ): Promise<void> => {
   const deadline = Date.now() + timeout;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() > deadline) {
       throw new Error(`Timed out waiting for ${message}`);
     }
@@ -214,7 +230,8 @@ export const waitFor = async (
   }
 };
 
-export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Ids handled by `consumer`, in delivery order. */
 export const idsOf = (log: readonly Delivery[], consumer: string, node?: string): string[] =>

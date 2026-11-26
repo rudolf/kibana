@@ -14,8 +14,9 @@
     "@kbn/core-elasticsearch-client-server-mocks",
     "@kbn/core-elasticsearch-server",
     "@kbn/core-pubsub-server",
-    "@kbn/core-test-helpers-kbn-server",
     "@kbn/logging",
-    "@kbn/logging-mocks"
+    "@kbn/logging-mocks",
+    "@kbn/test-es-server",
+    "@kbn/tooling-log"
   ]
 }
