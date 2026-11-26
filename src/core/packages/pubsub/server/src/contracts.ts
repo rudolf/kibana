@@ -50,15 +50,90 @@ export interface PubSubEventInit<TData> {
 export interface PubSubEvent<TData> extends PubSubEventInit<TData> {
   readonly topic: string;
   readonly acceptedAt: string;
+  /** Id of the plugin that published the event, set by Core. Part of the durable dedup key. */
+  readonly publisher: string;
 }
 
 /**
- * Handles one event for one consumer. A rejection is logged and the event is dropped for that consumer.
- * Handlers run with the consumer's own identity; the publisher's request is not forwarded.
+ * Second handler argument.
  *
  * @public
  */
-export type PubSubHandler<TData> = (event: PubSubEvent<TData>) => void | Promise<void>;
+export interface PubSubHandlerContext {
+  /** Aborted when the handler times out (durable and broadcast) or Kibana stops. */
+  readonly signal: AbortSignal;
+  /** 1 on the first delivery of this event to this consumer. Best effort across nodes. */
+  readonly attempt: number;
+}
+
+/**
+ * Handles one event for one consumer. Handlers run with the consumer's own identity; the
+ * publisher's request is not forwarded.
+ *
+ * - `in-process` and `broadcast`: a rejection is logged and the event is dropped for that consumer.
+ * - `durable`: a rejection (or a 30s timeout) is retried at the head of the consumer's log with
+ *   backoff; later events wait. Delivery is at least once, so handlers must be idempotent and
+ *   tolerate an older event arriving after a newer one has been handled once more.
+ *
+ * @public
+ */
+export type PubSubHandler<TData> = (
+  event: PubSubEvent<TData>,
+  context: PubSubHandlerContext
+) => void | Promise<void>;
+
+/**
+ * How a subscription receives events.
+ *
+ * - `in-process` (default): events published on this Kibana node only, best effort.
+ * - `durable` (durable topics only): each event is handled at least once, in publish order, by one
+ *   Kibana node with the background tasks role.
+ * - `broadcast` (durable topics only): every node with this subscription handles each event stored
+ *   while the node runs, best effort.
+ *
+ * @public
+ */
+export type PubSubDelivery = 'in-process' | 'durable' | 'broadcast';
+
+/**
+ * Why a durable consumer cannot receive some events.
+ *
+ * - `retention`: events in `fromSeqNo..toSeqNo` were deleted by retention before the consumer handled them.
+ * - `log_replaced`: the event index was replaced; events after `fromSeqNo` of the old log are lost.
+ * - `checkpoint_regression`: Elasticsearch lost acknowledged writes; events up to `toSeqNo` are skipped.
+ * - `state_lost`: the consumer position was lost; the consumer restarts at the newest event.
+ *
+ * @public
+ */
+export interface PubSubHistoryLost {
+  readonly reason: 'retention' | 'log_replaced' | 'checkpoint_regression' | 'state_lost';
+  readonly fromSeqNo?: number;
+  readonly toSeqNo?: number;
+}
+
+/**
+ * Called before a durable consumer moves past events it cannot receive. Awaited and retried like a
+ * handler. Start any long resync from here (for example by scheduling a task) and return.
+ *
+ * @public
+ */
+export type PubSubHistoryLostHandler = (
+  lost: PubSubHistoryLost,
+  context: { readonly signal: AbortSignal }
+) => void | Promise<void>;
+
+/**
+ * Options for {@link PubSubSetup.registerTopic}.
+ *
+ * @public
+ */
+export interface PubSubTopicOptions {
+  /**
+   * Store events in Elasticsearch so `durable` and `broadcast` subscriptions can receive them on
+   * any node. Requires `pubsub.durable.enabled`; otherwise publishing on the topic rejects.
+   */
+  readonly durable?: boolean;
+}
 
 /**
  * What `publish` resolves with. `acceptedAt` is the bus clock at accept time.
@@ -79,6 +154,10 @@ export interface PubSubSubscription<TData> {
   /** Name of this consumer within the plugin. Core scopes it so another plugin cannot take it. */
   readonly consumer: string;
   readonly handler: PubSubHandler<TData>;
+  /** Defaults to `in-process`. `durable` and `broadcast` require a durable topic. */
+  readonly delivery?: PubSubDelivery;
+  /** `durable` subscriptions only. */
+  readonly onHistoryLost?: PubSubHistoryLostHandler;
 }
 
 /**
@@ -92,7 +171,7 @@ export interface PubSubSetup {
    * Registers a topic during plugin setup.
    * Topic names are unique across Kibana; a second registration of the same name throws.
    */
-  registerTopic<TData>(topic: Topic<TData>): void;
+  registerTopic<TData>(topic: Topic<TData>, options?: PubSubTopicOptions): void;
 
   /**
    * Subscribes during plugin setup.
@@ -116,6 +195,12 @@ export interface PubSubStart {
    * is logged once, then again with the drop count when the queue drains. Events still queued when
    * Kibana stops are discarded, and a publish after stop resolves without queueing the event
    * (logged at debug). Consumers on other nodes never see the event.
+   *
+   * On a durable topic the promise resolves once the event is stored in Elasticsearch; `durable`
+   * and `broadcast` consumers on any node then receive it, and `in-process` consumers on this node
+   * get it as above. Publishing the same `id` again from the same plugin with equal data resolves
+   * with the original `acceptedAt`; different data rejects. A rejection does not prove the event
+   * was not stored: retry with the same id.
    */
   publish<TData>(
     topic: Topic<TData>,

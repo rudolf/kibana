@@ -11,8 +11,13 @@ export { assertTopicName, defineTopic } from './src/topic';
 export { PUBSUB_MAX_ID_LENGTH } from './src/contracts';
 export type { Topic } from './src/topic';
 export type {
+  PubSubDelivery,
   PubSubEvent,
   PubSubHandler,
+  PubSubHandlerContext,
+  PubSubHistoryLost,
+  PubSubHistoryLostHandler,
+  PubSubTopicOptions,
   PubSubSetup,
   PubSubStart,
   PubSubPublishResult,

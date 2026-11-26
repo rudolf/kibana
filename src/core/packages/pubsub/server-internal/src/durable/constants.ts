@@ -1,0 +1,88 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+export const EVENTS_INDEX = '.kibana-pubsub-events';
+export const STATE_INDEX = '.kibana-pubsub-state';
+
+/** Timings (ms). Only `retention` and `maxConcurrentHandlers` are configurable. */
+export interface DurableTimings {
+  readonly heartbeatInterval: number;
+  /** A node starts no handler unless a heartbeat was acknowledged this recently. */
+  readonly selfLivenessTimeout: number;
+  /** A peer whose heartbeat `_seq_no` has not changed for this long is dead. */
+  readonly peerLivenessTimeout: number;
+  /** A peer doc first seen with an older `last_seen` is ignored (wall clock). */
+  readonly staleDocAge: number;
+  readonly longPollTimeout: number;
+  readonly minCycleInterval: number;
+  readonly handlerTimeout: number;
+  /** Unsettled past `handlerTimeout + hungGrace`: the key is no longer advertised. */
+  readonly hungGrace: number;
+  readonly drainBudget: number;
+  readonly lazyPersistInterval: number;
+  readonly retryBase: number;
+  readonly retryCap: number;
+  readonly backpressureBase: number;
+  readonly backpressureCap: number;
+  readonly regressionGrace: number;
+  readonly noProgressWarning: number;
+  readonly cleanupInterval: number;
+  readonly cleanupBudget: number;
+  readonly shutdownGrace: number;
+}
+
+export const DEFAULT_TIMINGS: DurableTimings = {
+  heartbeatInterval: 10_000,
+  selfLivenessTimeout: 20_000,
+  peerLivenessTimeout: 30_000,
+  staleDocAge: 5 * 60_000,
+  longPollTimeout: 20_000,
+  minCycleInterval: 1_000,
+  handlerTimeout: 30_000,
+  hungGrace: 60_000,
+  drainBudget: 10_000,
+  lazyPersistInterval: 60_000,
+  retryBase: 5_000,
+  retryCap: 5 * 60_000,
+  backpressureBase: 1_000,
+  backpressureCap: 60_000,
+  regressionGrace: 5 * 60_000,
+  noProgressWarning: 30 * 60_000,
+  cleanupInterval: 60_000,
+  cleanupBudget: 20_000,
+  shutdownGrace: 3_000,
+};
+
+export const PAGE_SIZE = 100;
+export const CLEANUP_PAGE_SIZE = 500;
+/** Reserved rendezvous key for the retention cleanup owner. */
+export const CLEANUP_KEY = '__cleanup';
+
+/** Monotonic clock (ms) for intervals, wall clock (ms) for stored timestamps, and randomness. */
+export interface Clock {
+  monotonic(): number;
+  wall(): number;
+  random(): number;
+}
+
+export const systemClock: Clock = {
+  monotonic: () => performance.now(),
+  wall: () => Date.now(),
+  random: () => Math.random(),
+};
+
+/** Durable key: one cursor per `(consumer, topic)`. Neither part can contain `:`. */
+export const durableKey = (consumer: string, topic: string): string => `${consumer}:${topic}`;
+
+/** Full-jitter exponential backoff. `attempt` starts at 1. */
+export const backoffDelay = (clock: Clock, attempt: number, base: number, cap: number): number =>
+  Math.floor(clock.random() * Math.min(cap, base * 2 ** Math.min(attempt - 1, 30)));
+
+export const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
