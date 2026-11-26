@@ -41,6 +41,14 @@ ctx._source.index_uuid = params.new_uuid;
 ctx._source.seq_no = -1;
 ctx._source.retry = null;`;
 
+const REWIND_CURSOR = `
+if (ctx._source.index_uuid != params.index_uuid || ctx._source.seq_no != params.expected) {
+  ctx.op = 'noop';
+  return;
+}
+ctx._source.seq_no = params.seq_no;
+ctx._source.retry = null;`;
+
 const RAISE_FENCE = `
 if (params.seq_no <= ctx._source.seq_no) {
   ctx.op = 'noop';
@@ -176,6 +184,23 @@ export const replaceCursorLog = async (
     id: cursorId(key),
     retry_on_conflict: RETRY_ON_CONFLICT,
     script: { source: REPLACE_LOG, params: { old_uuid: oldUuid, new_uuid: newUuid } },
+  });
+};
+
+/**
+ * Moves a cursor back to the checkpoint after the log lost acknowledged writes (the only backward
+ * move; seq_nos above the checkpoint will be reused by new events). Compare-and-set on `expected`.
+ */
+export const rewindCursor = async (
+  client: ElasticsearchClient,
+  { key, uuid, seqNo }: CursorPosition,
+  expected: number
+): Promise<void> => {
+  await client.update({
+    index: STATE_INDEX,
+    id: cursorId(key),
+    retry_on_conflict: RETRY_ON_CONFLICT,
+    script: { source: REWIND_CURSOR, params: { index_uuid: uuid, seq_no: seqNo, expected } },
   });
 };
 

@@ -569,7 +569,7 @@ describe('PubSubEvent shape', () => {
     return { service, topic, received, subscribe };
   };
 
-  it('resolves with the id and acceptedAt, and delivers the producer event plus topic and acceptedAt', async () => {
+  it('resolves with the id and acceptedAt, and delivers the producer event plus topic, publisher and acceptedAt', async () => {
     const { service, topic, received, subscribe } = createHarness();
     subscribe('sync');
     const { publish } = service.start();
@@ -585,6 +585,7 @@ describe('PubSubEvent shape', () => {
     expect(event).toEqual({
       id: 'order-42:v7',
       topic: 'orders',
+      publisher: PLUGIN,
       data,
       acceptedAt: result.acceptedAt,
     });

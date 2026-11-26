@@ -9,10 +9,15 @@
 
 import type { Logger } from '@kbn/logging';
 import type { CoreContext, CoreService } from '@kbn/core-base-server-internal';
+import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import {
   assertTopicName,
   PUBSUB_MAX_ID_LENGTH,
+  type PubSubDelivery,
   type PubSubEvent,
+  type PubSubHandlerContext,
+  type PubSubHistoryLostHandler,
+  type PubSubTopicOptions,
   type PubSubEventInit,
   type PubSubPublishResult,
   type PubSubSubscription,
@@ -22,15 +27,29 @@ import { scopeConsumerName } from './consumer_name';
 import { findJsonRoundTripMismatch } from './json_round_trip';
 import { runWithoutRequestContext } from './run_without_request_context';
 import type { InternalPubSubSetup, InternalPubSubStart } from './internal_contracts';
+import type { PubSubConfigType } from './pubsub_config';
+import { DEFAULT_TIMINGS, systemClock } from './durable/constants';
+import { DurableRuntime } from './durable/durable_runtime';
 
 type Phase = 'created' | 'setup' | 'started' | 'stopped';
 
-type SubscriptionHandler = (event: PubSubEvent<unknown>) => void | Promise<void>;
+type SubscriptionHandler = (
+  event: PubSubEvent<unknown>,
+  context: PubSubHandlerContext
+) => void | Promise<void>;
+
+/** Dependencies of `start`; durable delivery needs Elasticsearch and the node roles. */
+export interface PubSubStartDeps {
+  readonly client: ElasticsearchClient;
+  readonly serverless: boolean;
+  readonly backgroundTasks: boolean;
+}
 
 /** An accepted event as queued: the data stays serialized until each consumer gets its own copy. */
 interface AcceptedEvent {
   readonly id: string;
   readonly topic: string;
+  readonly publisher: string;
   readonly acceptedAt: string;
   readonly serializedData: string;
 }
@@ -40,6 +59,8 @@ interface Subscription {
   /** Full consumer name, `${pluginId}.${consumer}`. */
   readonly consumer: string;
   readonly handler: SubscriptionHandler;
+  readonly delivery: PubSubDelivery;
+  readonly onHistoryLost?: PubSubHistoryLostHandler;
   readonly queue: AcceptedEvent[];
   running: boolean;
   /** Events dropped since this queue last drained, while it was at the cap. */
@@ -57,12 +78,17 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
   private readonly logger: Logger;
   /** Topic name to the plugin that registered it. Kept for diagnostics; it does not restrict publishing. */
   private readonly topics = new Map<string, string>();
+  private readonly durableTopics = new Set<string>();
+  /** Resolves with the runtime once durable started on this node, or `undefined` if disabled. */
+  private durable: Promise<DurableRuntime | undefined> = Promise.resolve(undefined);
   private readonly subscriptions: Subscription[] = [];
   /** In dev mode, data that does not survive the JSON round trip is rejected instead of delivered mangled. */
   private readonly checkJsonRoundTrip: boolean;
   private phase: Phase = 'created';
+  /** Aborted on stop; the signal in-process handlers receive. */
+  private readonly stopController = new AbortController();
 
-  constructor(coreContext: CoreContext) {
+  constructor(private readonly coreContext: CoreContext) {
     this.logger = coreContext.logger.get('pubsub');
     this.checkJsonRoundTrip = coreContext.env.mode.dev;
   }
@@ -76,8 +102,8 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     this.logger.debug('Setting up pubsub service');
 
     return {
-      registerTopic: (pluginId, topic) => {
-        this.registerTopic(pluginId, topic);
+      registerTopic: (pluginId, topic, options) => {
+        this.registerTopic(pluginId, topic, options);
       },
       subscribe: (pluginId, topic, subscription) => {
         this.subscribe(pluginId, topic, subscription);
@@ -85,7 +111,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     };
   }
 
-  public start(): InternalPubSubStart {
+  public start(deps?: PubSubStartDeps): InternalPubSubStart {
     if (this.phase !== 'setup') {
       throw new Error('Pubsub cannot start before setup.');
     }
@@ -98,15 +124,52 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
         );
       });
 
+    this.subscriptions
+      .filter(({ delivery, topic }) => delivery !== 'in-process' && !this.durableTopics.has(topic))
+      .forEach(({ consumer, topic, delivery }) => {
+        throw new Error(
+          `Pubsub consumer "${consumer}" uses "${delivery}" delivery, but topic "${topic}" is not durable.`
+        );
+      });
+
     this.phase = 'started';
+    this.durable = this.startDurable(deps);
 
     return {
       publish: (pluginId, topic, init) => this.publish(pluginId, topic, init),
     };
   }
 
-  public stop(): void {
+  public async stop(): Promise<void> {
     this.phase = 'stopped';
+    this.stopController.abort();
+    const runtime = await this.durable;
+    await runtime?.stop();
+  }
+
+  private async startDurable(
+    deps: PubSubStartDeps | undefined
+  ): Promise<DurableRuntime | undefined> {
+    const config = this.coreContext.configService.atPathSync<PubSubConfigType>('pubsub');
+    if (!deps || !config.durable?.enabled) {
+      return undefined;
+    }
+    const runtime = new DurableRuntime({
+      client: deps.client,
+      serverless: deps.serverless,
+      backgroundTasks: deps.backgroundTasks,
+      logger: this.logger.get('durable'),
+      clock: systemClock,
+      timings: DEFAULT_TIMINGS,
+      retention: config.durable.retention.asMilliseconds(),
+      maxConcurrentHandlers: config.durable.maxConcurrentHandlers,
+      kibanaVersion: this.coreContext.env.packageInfo.version,
+      subscriptions: this.subscriptions.flatMap(
+        ({ delivery, topic, consumer, handler, onHistoryLost }) =>
+          delivery === 'in-process' ? [] : [{ delivery, topic, consumer, handler, onHistoryLost }]
+      ),
+    });
+    return (await runtime.start()) ? runtime : undefined;
   }
 
   private async publish<TData>(
@@ -128,6 +191,10 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       this.assertJsonRoundTrip(topic.name, init.data, serializedData);
     }
 
+    if (this.durableTopics.has(topic.name)) {
+      return this.publishDurable(pluginId, topic.name, init.id, serializedData);
+    }
+
     if (this.phase === 'stopped') {
       this.logger.debug(
         `Dropping pubsub event "${init.id}" on topic "${topic.name}" from plugin "${pluginId}" because Kibana is stopping.`
@@ -138,6 +205,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     const event: AcceptedEvent = {
       id: init.id,
       topic: topic.name,
+      publisher: pluginId,
       acceptedAt: new Date().toISOString(),
       serializedData,
     };
@@ -150,7 +218,35 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     return { id: event.id, acceptedAt: event.acceptedAt };
   }
 
-  private registerTopic<TData>(pluginId: string, topic: Topic<TData>): void {
+  /** Stores the event, then hands it to this node's in-process consumers. */
+  private async publishDurable(
+    publisher: string,
+    topic: string,
+    id: string,
+    serializedData: string
+  ): Promise<PubSubPublishResult> {
+    const runtime = this.phase === 'started' ? await this.durable : undefined;
+    if (!runtime) {
+      throw new Error(
+        `Topic "${topic}" is durable, but durable pubsub is not available on this node (disabled, failed to start, or stopping).`
+      );
+    }
+    const stored = await runtime.publish({
+      topic,
+      publisher,
+      id,
+      serializedData,
+      acceptedAt: new Date().toISOString(),
+    });
+    this.enqueue({ id, topic, publisher, acceptedAt: stored.acceptedAt, serializedData });
+    return { id, acceptedAt: stored.acceptedAt };
+  }
+
+  private registerTopic<TData>(
+    pluginId: string,
+    topic: Topic<TData>,
+    options: PubSubTopicOptions = {}
+  ): void {
     if (this.phase !== 'setup') {
       throw new Error(`Cannot register topic "${topic.name}" outside of setup.`);
     }
@@ -164,12 +260,15 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     }
 
     this.topics.set(topic.name, pluginId);
+    if (options.durable) {
+      this.durableTopics.add(topic.name);
+    }
   }
 
   private subscribe<TData>(
     pluginId: string,
     topic: Topic<TData>,
-    { consumer, handler }: PubSubSubscription<TData>
+    { consumer, handler, delivery = 'in-process', onHistoryLost }: PubSubSubscription<TData>
   ): void {
     if (this.phase !== 'setup') {
       throw new Error(
@@ -181,6 +280,11 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     assertTopicName(topic.name);
 
     const scopedConsumer = scopeConsumerName(pluginId, consumer);
+    if (onHistoryLost && delivery !== 'durable') {
+      throw new Error(
+        `Consumer "${scopedConsumer}" sets onHistoryLost, which needs durable delivery.`
+      );
+    }
     const alreadySubscribed = this.subscriptions.some(
       (subscription) =>
         subscription.topic === topic.name && subscription.consumer === scopedConsumer
@@ -194,7 +298,9 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     this.subscriptions.push({
       topic: topic.name,
       consumer: scopedConsumer,
-      handler: (event) => handler(event as PubSubEvent<TData>),
+      handler: (event, context) => handler(event as PubSubEvent<TData>, context),
+      delivery,
+      onHistoryLost,
       queue: [],
       running: false,
       droppedWhileFull: 0,
@@ -203,7 +309,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
 
   private enqueue(event: AcceptedEvent): void {
     this.subscriptions
-      .filter((subscription) => subscription.topic === event.topic)
+      .filter(({ topic, delivery }) => topic === event.topic && delivery === 'in-process')
       .forEach((subscription) => {
         if (subscription.queue.length >= PUBSUB_MAX_PENDING_EVENTS) {
           this.noteQueueFull(subscription, event.topic);
@@ -237,7 +343,9 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
 
       const event = this.deliverable(accepted);
       try {
-        await runWithoutRequestContext(() => subscription.handler(event));
+        await runWithoutRequestContext(() =>
+          subscription.handler(event, { signal: this.stopController.signal, attempt: 1 })
+        );
       } catch (error) {
         const detail = error instanceof Error ? error.message : 'unknown failure';
         this.logger.error(
@@ -280,10 +388,11 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
   private deliverable({
     id,
     topic,
+    publisher,
     acceptedAt,
     serializedData,
   }: AcceptedEvent): PubSubEvent<unknown> {
-    return Object.freeze({ id, topic, acceptedAt, data: JSON.parse(serializedData) });
+    return Object.freeze({ id, topic, publisher, acceptedAt, data: JSON.parse(serializedData) });
   }
 
   private assertEventId(id: string): void {

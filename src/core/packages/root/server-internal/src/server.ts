@@ -666,7 +666,11 @@ export class Server {
 
     const featureFlagsStart = this.featureFlags.start({ savedObjects: savedObjectsStart });
     this.eventLoopWatchdog.start({ featureFlags: featureFlagsStart });
-    const pubsubStart = this.pubsub.start();
+    const pubsubStart = this.pubsub.start({
+      client: elasticsearchStart.client.asInternalUser,
+      serverless: elasticsearchStart.getCapabilities().serverless,
+      backgroundTasks: this.nodeRoles?.backgroundTasks ?? false,
+    });
 
     const pricingStart = this.pricing.start();
 
@@ -720,7 +724,7 @@ export class Server {
     this.httpRateLimiter.stop();
     await this.analytics.stop();
     await this.http.stop(); // HTTP server has to stop before savedObjects and ES clients are closed to be able to gracefully attempt to resolve any pending requests
-    this.pubsub.stop(); // Stop dispatching before consumers are torn down, so no handler starts against a stopped plugin
+    await this.pubsub.stop(); // Stop dispatching before consumers are torn down, so no handler starts against a stopped plugin
     await this.plugins.stop();
     await this.savedObjects.stop();
     await this.elasticsearch.stop();

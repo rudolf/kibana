@@ -1,0 +1,143 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+import { createHash } from 'crypto';
+import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
+import { STATE_INDEX, type Clock, type DurableTimings } from './constants';
+import { nodeId } from './state_store';
+import { statusCode } from './indices';
+
+interface NodeDoc {
+  readonly type: 'node';
+  readonly keys: readonly string[];
+  readonly last_seen: string;
+  readonly kibana_version: string;
+}
+
+interface Peer {
+  readonly seqNo: number;
+  /** Monotonic time the doc's `_seq_no` last changed; `-Infinity` for a stale doc. */
+  readonly changedAt: number;
+  readonly keys: ReadonlySet<string>;
+}
+
+export interface MembershipOptions {
+  readonly client: ElasticsearchClient;
+  readonly instanceId: string;
+  readonly kibanaVersion: string;
+  readonly clock: Clock;
+  readonly timings: DurableTimings;
+  /** Keys this node can run now (hung keys excluded). */
+  readonly advertisedKeys: () => readonly string[];
+}
+
+/** Pinned wire format: every version must rank `(key, instance)` pairs identically. */
+export const rendezvousScore = (key: string, instanceId: string): string =>
+  createHash('sha256').update(`${key}\n${instanceId}`).digest('hex');
+
+/**
+ * Heartbeats this node and keeps a local view of live peers. Ownership is rendezvous hashing over
+ * that view; nodes never agree on it, they usually converge on it.
+ */
+export class Membership {
+  private lastAck: number | undefined;
+  private firstAck: number | undefined;
+  private peers = new Map<string, Peer>();
+
+  constructor(private readonly options: MembershipOptions) {}
+
+  /** Writes `node:<instanceId>`. Rejects on failure; self-liveness then lapses. */
+  public async heartbeat(): Promise<void> {
+    const { client, instanceId, kibanaVersion, clock } = this.options;
+    const document: NodeDoc = {
+      type: 'node',
+      keys: [...this.options.advertisedKeys()],
+      last_seen: new Date(clock.wall()).toISOString(),
+      kibana_version: kibanaVersion,
+    };
+    await client.index({ index: STATE_INDEX, id: nodeId(instanceId), document });
+    const now = clock.monotonic();
+    this.lastAck = now;
+    this.firstAck ??= now;
+  }
+
+  /** Reads all node docs. On failure the previous view is kept and nobody ages. */
+  public async refreshView(): Promise<void> {
+    const { client, clock, timings, instanceId } = this.options;
+    const response = await client.search<NodeDoc>({
+      index: STATE_INDEX,
+      query: { term: { type: 'node' } },
+      size: 10_000,
+      seq_no_primary_term: true,
+      _source: ['keys', 'last_seen'],
+    });
+    const now = clock.monotonic();
+    const next = new Map<string, Peer>();
+    for (const hit of response.hits.hits) {
+      const id = hit._id?.slice('node:'.length);
+      if (!id || id === instanceId || !hit._source || hit._seq_no === undefined) {
+        continue;
+      }
+      const seqNo = hit._seq_no as number;
+      const previous = this.peers.get(id);
+      let changedAt = previous?.seqNo === seqNo ? previous.changedAt : now;
+      if (!previous && clock.wall() - Date.parse(hit._source.last_seen) > timings.staleDocAge) {
+        changedAt = -Infinity;
+      }
+      next.set(id, { seqNo, changedAt, keys: new Set(hit._source.keys) });
+    }
+    this.peers = next;
+  }
+
+  /** Only a node whose heartbeat was recently acknowledged starts handlers. */
+  public isSelfAlive(): boolean {
+    const { clock, timings } = this.options;
+    return (
+      this.lastAck !== undefined && clock.monotonic() - this.lastAck <= timings.selfLivenessTimeout
+    );
+  }
+
+  /** True once alive and one heartbeat interval past the first acknowledged heartbeat. */
+  public isActive(): boolean {
+    const { clock, timings } = this.options;
+    return (
+      this.isSelfAlive() &&
+      this.firstAck !== undefined &&
+      clock.monotonic() - this.firstAck >= timings.heartbeatInterval
+    );
+  }
+
+  /** Whether this node is the rendezvous owner of `key` in its current view. */
+  public owns(key: string): boolean {
+    if (!this.isActive() || !this.options.advertisedKeys().includes(key)) {
+      return false;
+    }
+    const { clock, timings, instanceId } = this.options;
+    const now = clock.monotonic();
+    const mine = rendezvousScore(key, instanceId);
+    for (const [id, peer] of this.peers) {
+      const alive = now - peer.changedAt < timings.peerLivenessTimeout;
+      if (alive && peer.keys.has(key) && rendezvousScore(key, id) > mine) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Deletes this node's doc so peers take over without waiting for liveness to lapse. */
+  public async leave(): Promise<void> {
+    try {
+      await this.options.client.delete({ index: STATE_INDEX, id: nodeId(this.options.instanceId) });
+    } catch (error) {
+      if (statusCode(error) !== 404) {
+        throw error;
+      }
+    }
+  }
+}
