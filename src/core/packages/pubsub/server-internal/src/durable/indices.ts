@@ -82,6 +82,12 @@ const createIndex = async (
   }
 };
 
+/** Creates the events index (exported for the runbook-style "index replaced" test). */
+export const createEventsIndex = (
+  client: ElasticsearchClient,
+  serverless: boolean
+): Promise<void> => createIndex(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+
 /** Reads the events index UUID and shard count; `undefined` if the index does not exist. */
 export const readLogInfo = async (client: ElasticsearchClient): Promise<LogInfo | undefined> => {
   try {
@@ -135,7 +141,7 @@ export const ensureIndices = async (
           'Restore both indices or neither; durable pub/sub is disabled on this node.'
       );
     }
-    await createIndex(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+    await createEventsIndex(client, serverless);
     info = await requireLogInfo(client);
   }
 

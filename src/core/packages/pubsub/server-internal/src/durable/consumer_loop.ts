@@ -245,6 +245,9 @@ export class ConsumerLoop {
       return [header, body];
     });
     const response = await client.fleet.msearch<EventDoc>({ index: EVENTS_INDEX, searches });
+    // ES answers with `responses` like `_msearch`; the client types call it `docs`.
+    const items =
+      (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ?? response.docs;
 
     // Bracket: the pages belong to log `uuid` and no deletion passed their start.
     const [after, fence] = await Promise.all([requireLogInfo(client), readFence(client, uuid)]);
@@ -254,7 +257,7 @@ export class ConsumerLoop {
     }
     let failure: string | undefined;
     groups.forEach((group, i) => {
-      const item = response.docs[i];
+      const item = items[i];
       failure ??= itemFailure(item);
       if (itemFailure(item) !== undefined || 'error' in item) return;
       if (fence > group.from) {
