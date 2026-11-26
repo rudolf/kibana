@@ -124,7 +124,7 @@ export class ConsumerLoop {
     }, at - now);
   }
 
-  /** Runs one cycle now (tests and the wake loop await it). */
+  /** Runs one cycle now, or marks one pending if a cycle is running. */
   public async runCycle(): Promise<void> {
     if (this.running || this.stopController.signal.aborted) {
       this.pending = true;
