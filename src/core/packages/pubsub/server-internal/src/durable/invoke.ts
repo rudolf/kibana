@@ -7,6 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import type { Sleep } from '@kbn/core-base-server-internal';
 import { runWithoutRequestContext } from '../run_without_request_context';
 import { errorMessage } from './constants';
 
@@ -15,48 +16,49 @@ export type InvokeResult =
   | {
       readonly ok: false;
       readonly error: string;
-      /** Set on timeout: resolves when the abandoned invocation finally settles. */
+      /** Set when abandoned: resolves once the invocation finally settles. */
       readonly settled?: Promise<void>;
     };
 
+export interface InvokeOptions {
+  readonly timeout: number;
+  readonly sleep: Sleep;
+  /** Shutdown: aborts the handler's signal; its completion is still awaited. */
+  readonly stop: AbortSignal;
+  /** End of the shutdown grace: stop waiting, as on timeout. */
+  readonly abandon: AbortSignal;
+}
+
 /**
- * Runs `fn`. After `timeout` its signal is aborted and the result is a failure carrying
- * `settled`: the caller frees its slot but keeps the key blocked until the invocation settles,
- * so a key never has two invocations at once and a hang costs only its own key.
+ * Runs `fn`. After `timeout` (or once abandoned) its signal is aborted and the result is a
+ * failure carrying `settled`: the caller frees its slot but keeps the key blocked until the
+ * invocation settles, so a key never has two invocations at once.
  */
 export const invokeWithTimeout = async (
   fn: (signal: AbortSignal) => unknown,
-  timeout: number,
-  stopSignal: AbortSignal
+  { timeout, sleep, stop, abandon }: InvokeOptions
 ): Promise<InvokeResult> => {
   const controller = new AbortController();
-  const onStop = () => controller.abort(new Error('Kibana is stopping'));
-  stopSignal.addEventListener('abort', onStop, { once: true });
-
+  const signal = AbortSignal.any([controller.signal, stop]);
   const outcome: Promise<InvokeResult> = (async () => {
     try {
-      await runWithoutRequestContext(() => fn(controller.signal));
+      await runWithoutRequestContext(() => fn(signal));
       return { ok: true } as const;
     } catch (error) {
       return { ok: false, error: errorMessage(error) } as const;
-    } finally {
-      stopSignal.removeEventListener('abort', onStop);
     }
   })();
-
-  let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), timeout);
-  });
-  const first = await Promise.race([outcome, timedOut]);
-  clearTimeout(timer);
-  if (first !== 'timeout') {
-    return first;
-  }
+  const done = new AbortController();
+  const expired = sleep(timeout, AbortSignal.any([done.signal, abandon])).then(
+    () => 'expired' as const
+  );
+  const first = await Promise.race([outcome, expired]);
+  done.abort();
+  if (first !== 'expired') return first;
   controller.abort(new Error('handler timed out'));
   return {
     ok: false,
-    error: `timed out after ${timeout}ms`,
+    error: abandon.aborted ? 'abandoned at shutdown' : `timed out after ${timeout}ms`,
     settled: outcome.then(() => undefined),
   };
 };

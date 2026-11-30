@@ -1,0 +1,252 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
+import { loggerMock } from '@kbn/logging-mocks';
+import { deliver, type DeliverDeps, type DeliveryHandler, type KeySpec } from './deliver';
+import type { Work } from './loop_model';
+import { event } from './loop_test_helpers';
+import { scheduler, type Scheduler } from './scheduler_test_helpers';
+
+const TIMEOUT = 5_000;
+const DEADLINE = 1_500;
+
+const spec = (key: string, handler: DeliveryHandler, extra: Partial<KeySpec> = {}): KeySpec => ({
+  key,
+  scope: 'cluster',
+  topic: 'orders',
+  consumer: key,
+  handler,
+  ...extra,
+});
+
+const events = (id: string, seqNos: number[], attempt = 1): Work => ({
+  kind: 'events',
+  id,
+  uuid: 'u1',
+  events: [event(seqNos[0]), ...seqNos.slice(1).map((n) => event(n))],
+  scannedTo: 10,
+  attempt,
+});
+
+const setup = (specs: KeySpec[], overrides: Partial<DeliverDeps> = {}) => {
+  const time: Scheduler = scheduler();
+  const client = elasticsearchClientMock.createElasticsearchClient();
+  client.bulk.mockResolvedValue({ items: [{ update: { status: 200 } }] } as never);
+  const stop = new AbortController();
+  const abandon = new AbortController();
+  const hung: string[] = [];
+  const deps: DeliverDeps = {
+    client,
+    logger: loggerMock.create(),
+    specs: new Map(specs.map((s) => [s.key, s])),
+    maxConcurrentHandlers: 5,
+    handlerTimeout: TIMEOUT,
+    deadline: DEADLINE,
+    now: time.now,
+    sleep: time.sleep,
+    runs: () => true,
+    stop: stop.signal,
+    abandon: abandon.signal,
+    onHung: (id) => hung.push(id),
+    ...overrides,
+  };
+  return { time, client, stop, abandon, hung, deps };
+};
+
+/** A handler taking `ms` of virtual time per event, recording what it saw. */
+const slow =
+  (time: Scheduler, ms: number, seen: string[]): DeliveryHandler =>
+  async (e, { signal, attempt }) => {
+    seen.push(`${e.id}#${attempt}@${time.now()}`);
+    await time.sleep(ms, signal);
+  };
+
+describe('deliver', () => {
+  it('delivers each key in order; the head carries its attempt, later events attempt 1', async () => {
+    const seen: string[] = [];
+    const { time, deps } = setup([
+      spec('a', (e, { attempt }) => void seen.push(`${e.id}#${attempt}`)),
+    ]);
+    const result = await time.run(deliver(deps, [events('a', [5, 7], 3)]));
+    expect(seen).toEqual(['e5#3', 'e7#1']);
+    expect(result.outcomes).toEqual([{ id: 'a', delivered: 7, completed: true }]);
+  });
+
+  it('stops a key at its first failure and reports the handled prefix', async () => {
+    const seen: string[] = [];
+    const { time, deps } = setup([
+      spec('a', (e) => {
+        seen.push(e.id);
+        if (e.id === 'e7') throw new Error('boom');
+      }),
+    ]);
+    const { outcomes } = await time.run(deliver(deps, [events('a', [5, 7, 8])]));
+    expect(outcomes).toEqual([
+      {
+        id: 'a',
+        delivered: 5,
+        failure: { what: 'handling event "e7"', error: 'boom', timedOut: false },
+      },
+    ]);
+    expect(seen).toEqual(['e5', 'e7']);
+  });
+
+  it('starts no handler for a key this node no longer runs', async () => {
+    const handler = jest.fn();
+    const { time, deps } = setup([spec('a', handler)], { runs: () => false });
+    const { outcomes } = await time.run(deliver(deps, [events('a', [5])]));
+    expect(handler).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([{ id: 'a', delivered: undefined }]);
+  });
+
+  it('runs up to maxConcurrentHandlers keys at once', async () => {
+    const seen: string[] = [];
+    const { time, deps } = setup([], { maxConcurrentHandlers: 2 });
+    const specs = ['a', 'b', 'c'].map((k) => spec(k, slow(time, 100, seen)));
+    const { outcomes } = await time.run(
+      deliver(
+        { ...deps, specs: new Map(specs.map((s) => [s.key, s])) },
+        ['a', 'b', 'c'].map((k) => events(k, [5]))
+      )
+    );
+    expect(seen).toEqual(['e5#1@0', 'e5#1@0', 'e5#1@100']);
+    expect(outcomes).toHaveLength(3);
+  });
+
+  it('frees the slot when a handler times out; the key is reported HUNG until it settles', async () => {
+    const seen: string[] = [];
+    const { time, deps, hung } = setup([], { maxConcurrentHandlers: 1, deadline: 2 * TIMEOUT });
+    // Ignores its abort signal and never settles.
+    const stuck = spec('a', () => new Promise(() => {}));
+    const fine = spec('b', slow(time, 10, seen));
+    const run = deliver(
+      {
+        ...deps,
+        specs: new Map([
+          ['a', stuck],
+          ['b', fine],
+        ]),
+      },
+      [events('a', [5, 6]), events('b', [5])]
+    );
+    const { outcomes, duration, slowest } = await time.run(run);
+    expect(outcomes[0]).toEqual({
+      id: 'a',
+      delivered: undefined,
+      failure: {
+        what: 'handling event "e5"',
+        error: `timed out after ${TIMEOUT}ms`,
+        timedOut: true,
+      },
+    });
+    expect(hung).toEqual(['a']);
+    // b ran in the slot a's timeout freed.
+    expect(outcomes[1]).toEqual({ id: 'b', delivered: 5, completed: true });
+    expect(seen).toEqual([`e5#1@${TIMEOUT}`]);
+    expect(duration).toBe(TIMEOUT + 10);
+    expect(slowest).toBe('a');
+  });
+
+  it('starts no invocation after the deadline and reports the rest as unfinished', async () => {
+    const seen: string[] = [];
+    const { time, deps } = setup([]);
+    const s = spec('a', slow(time, 1_000, seen));
+    const { outcomes } = await time.run(
+      deliver({ ...deps, specs: new Map([['a', s]]) }, [events('a', [5, 6, 7])])
+    );
+    expect(seen).toEqual(['e5#1@0', 'e6#1@1000']);
+    expect(outcomes).toEqual([{ id: 'a', delivered: 6 }]);
+  });
+
+  it('calls onHistoryLost, then logs, then moves the cursor; a failing hook writes nothing', async () => {
+    const order: string[] = [];
+    let fail = true;
+    const hook = jest.fn(async () => {
+      order.push('hook');
+      if (fail) throw new Error('not yet');
+    });
+    const lost: Work = {
+      kind: 'lost',
+      id: 'a',
+      uuid: 'u1',
+      lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 9 },
+    };
+    const { time, deps, client } = setup([spec('a', jest.fn(), { onHistoryLost: hook })]);
+    (deps.logger.error as jest.Mock).mockImplementation(() => order.push('log'));
+    client.bulk.mockImplementation((async () => {
+      order.push('write');
+      return { items: [{ update: { status: 200 } }] };
+    }) as never);
+    const first = await time.run(deliver(deps, [lost]));
+    expect(first.outcomes[0]).toMatchObject({ id: 'a', failure: { error: 'not yet' } });
+    fail = false;
+    const second = await time.run(deliver(deps, [lost]));
+    expect(second.outcomes[0]).toEqual({ id: 'a', recoveredTo: 9 });
+    expect(order).toEqual(['hook', 'hook', 'log', 'write']);
+    expect(deps.logger.error).toHaveBeenCalledWith(
+      expect.stringMatching(/lost events 5..9 to retention/)
+    );
+  });
+
+  it('rechecks ownership after the hook: no recovery write for a key lost meanwhile', async () => {
+    let owned = true;
+    const hook = async () => {
+      owned = false;
+    };
+    const lost: Work = {
+      kind: 'lost',
+      id: 'a',
+      uuid: 'u1',
+      lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 9 },
+    };
+    const { time, deps, client } = setup([spec('a', jest.fn(), { onHistoryLost: hook })], {
+      runs: () => owned,
+    });
+    const { outcomes } = await time.run(deliver(deps, [lost]));
+    expect(outcomes).toEqual([{ id: 'a' }]);
+    expect(client.bulk).not.toHaveBeenCalled();
+  });
+
+  it('at shutdown starts nothing new but records completions within the grace', async () => {
+    const seen: string[] = [];
+    const aborted: boolean[] = [];
+    const { time, deps, stop } = setup([]);
+    const s = spec('a', async (e, { signal }) => {
+      seen.push(e.id);
+      await time.sleep(200); // finishes despite the abort
+      aborted.push(signal.aborted);
+    });
+    const run = deliver({ ...deps, specs: new Map([['a', s]]) }, [events('a', [5, 6])]);
+    await time.advance(100);
+    stop.abort();
+    const { outcomes } = await time.run(run);
+    expect(seen).toEqual(['e5']);
+    expect(aborted).toEqual([true]);
+    expect(outcomes).toEqual([{ id: 'a', delivered: 5 }]);
+  });
+
+  it('abandons invocations still running at the end of the grace', async () => {
+    const { time, deps, stop, abandon, hung } = setup([spec('a', () => new Promise(() => {}))]);
+    const run = deliver(deps, [events('a', [5])]);
+    await time.advance(100);
+    stop.abort();
+    await time.advance(100);
+    abandon.abort();
+    const { outcomes } = await time.run(run);
+    expect(outcomes).toEqual([
+      {
+        id: 'a',
+        delivered: undefined,
+        failure: { what: 'handling event "e5"', error: 'abandoned at shutdown', timedOut: true },
+      },
+    ]);
+    expect(hung).toEqual(['a']);
+  });
+});

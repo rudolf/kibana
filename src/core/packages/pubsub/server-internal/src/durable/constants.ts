@@ -7,8 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { createHash } from 'crypto';
-
 /** Aliases; every write uses `require_alias` so nothing is auto-created. */
 export const EVENTS_INDEX = '.kibana-pubsub-events';
 export const STATE_INDEX = '.kibana-pubsub-state';
@@ -24,9 +22,11 @@ export interface DurableTimings {
   readonly staleDocAge: number;
   readonly longPollTimeout: number;
   readonly minCycleInterval: number;
+  /** Handlers are cheap side effects; a slower one is abandoned (its key HUNG until it settles). */
   readonly handlerTimeout: number;
   /** Unsettled past `handlerTimeout + hungGrace`: the key is no longer advertised. */
   readonly hungGrace: number;
+  /** DELIVER deadline: no handler invocation starts later than this into a DELIVER step. */
   readonly drainBudget: number;
   readonly lazyPersistInterval: number;
   readonly retryBase: number;
@@ -50,9 +50,9 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   staleDocAge: 5 * 60_000,
   longPollTimeout: 20_000,
   minCycleInterval: 1_000,
-  handlerTimeout: 30_000,
+  handlerTimeout: 5_000,
   hungGrace: 60_000,
-  drainBudget: 10_000,
+  drainBudget: 1_500,
   lazyPersistInterval: 60_000,
   retryBase: 5_000,
   retryCap: 5 * 60_000,
@@ -66,35 +66,36 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   shutdownGrace: 3_000,
 };
 
+/** A DELIVER step longer than this is logged with its slowest key. */
+export const SLOW_DELIVER_WARNING = 2_000;
+
 export const PAGE_SIZE = 100;
 export const CLEANUP_PAGE_SIZE = 500;
 /** Reserved rendezvous key for the retention cleanup owner. */
 export const CLEANUP_KEY = '__cleanup';
 
-/** Monotonic clock (ms) for intervals and wall clock (ms) for stored timestamps. */
+/** Monotonic clock (ms), wall clock (ms) for stored timestamps, and random samples for jitter. */
 export interface Clock {
   monotonic(): number;
   wall(): number;
+  random(): number;
 }
 
 export const systemClock: Clock = {
   monotonic: () => performance.now(),
   wall: () => Date.now(),
+  random: () => Math.random(),
 };
 
 /** Durable key: one cursor per `(consumer, topic)`. Neither part can contain `:`. */
 export const durableKey = (consumer: string, topic: string): string => `${consumer}:${topic}`;
 
 /**
- * Full-jitter exponential backoff, pure: the jitter is a hash of `seed` (node or key) and
- * `attempt`, so models stay deterministic while different nodes and keys spread out.
- * `attempt` starts at 1.
+ * Full-jitter exponential backoff. `sample` in [0, 1) is drawn at the action boundary, so models
+ * stay pure while delays vary across nodes, keys and incidents. `attempt` starts at 1.
  */
-export const backoffDelay = (seed: string, attempt: number, base: number, cap: number): number => {
-  const fraction =
-    createHash('sha256').update(`${seed}\n${attempt}`).digest().readUInt32BE(0) / 2 ** 32;
-  return Math.floor(fraction * Math.min(cap, base * 2 ** Math.min(attempt - 1, 30)));
-};
+export const backoffDelay = (sample: number, attempt: number, base: number, cap: number): number =>
+  Math.floor(sample * Math.min(cap, base * 2 ** Math.min(attempt - 1, 30)));
 
 export const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);

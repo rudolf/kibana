@@ -155,3 +155,25 @@ export const ensureIndices = async (
   }
   return info;
 };
+
+/**
+ * Reads the events index global checkpoint (−1 when empty). With `after`, a long-poll that
+ * resolves once the checkpoint moves past it or the timeout passes.
+ */
+export const readCheckpoint = async (
+  client: ElasticsearchClient,
+  poll?: { readonly after: number; readonly timeout: number; readonly signal: AbortSignal }
+): Promise<number> => {
+  const response = poll
+    ? await client.fleet.globalCheckpoints(
+        {
+          index: EVENTS_INDEX,
+          wait_for_advance: true,
+          checkpoints: [poll.after],
+          timeout: `${poll.timeout}ms`,
+        },
+        { signal: poll.signal, requestTimeout: poll.timeout + 10_000 }
+      )
+    : await client.fleet.globalCheckpoints({ index: EVENTS_INDEX, checkpoints: [] });
+  return response.global_checkpoints[0];
+};
