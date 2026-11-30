@@ -52,7 +52,9 @@ const work: Work = {
 };
 const failure = { what: 'handling event "e5"', error: 'boom', timedOut: false };
 
-const states: Record<string, LoopState> = {
+const states: {
+  [P in Exclude<LoopState['phase'], 'DONE'>]: Extract<LoopState, { phase: P }>;
+} = {
   WAIT: { ...base, phase: 'WAIT', pause: 0, idle: 0 },
   READ: { ...base, phase: 'READ' },
   SEARCH: {
