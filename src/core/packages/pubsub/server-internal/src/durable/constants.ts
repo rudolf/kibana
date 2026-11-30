@@ -7,6 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import { createHash } from 'crypto';
+
 /** Aliases; every write uses `require_alias` so nothing is auto-created. */
 export const EVENTS_INDEX = '.kibana-pubsub-events';
 export const STATE_INDEX = '.kibana-pubsub-state';
@@ -69,25 +71,30 @@ export const CLEANUP_PAGE_SIZE = 500;
 /** Reserved rendezvous key for the retention cleanup owner. */
 export const CLEANUP_KEY = '__cleanup';
 
-/** Monotonic clock (ms) for intervals, wall clock (ms) for stored timestamps, and randomness. */
+/** Monotonic clock (ms) for intervals and wall clock (ms) for stored timestamps. */
 export interface Clock {
   monotonic(): number;
   wall(): number;
-  random(): number;
 }
 
 export const systemClock: Clock = {
   monotonic: () => performance.now(),
   wall: () => Date.now(),
-  random: () => Math.random(),
 };
 
 /** Durable key: one cursor per `(consumer, topic)`. Neither part can contain `:`. */
 export const durableKey = (consumer: string, topic: string): string => `${consumer}:${topic}`;
 
-/** Full-jitter exponential backoff. `attempt` starts at 1. */
-export const backoffDelay = (clock: Clock, attempt: number, base: number, cap: number): number =>
-  Math.floor(clock.random() * Math.min(cap, base * 2 ** Math.min(attempt - 1, 30)));
+/**
+ * Full-jitter exponential backoff, pure: the jitter is a hash of `seed` (node or key) and
+ * `attempt`, so models stay deterministic while different nodes and keys spread out.
+ * `attempt` starts at 1.
+ */
+export const backoffDelay = (seed: string, attempt: number, base: number, cap: number): number => {
+  const fraction =
+    createHash('sha256').update(`${seed}\n${attempt}`).digest().readUInt32BE(0) / 2 ** 32;
+  return Math.floor(fraction * Math.min(cap, base * 2 ** Math.min(attempt - 1, 30)));
+};
 
 export const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);

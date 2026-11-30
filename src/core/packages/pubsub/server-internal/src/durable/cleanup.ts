@@ -10,7 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import { CLEANUP_PAGE_SIZE, EVENTS_INDEX, STATE_INDEX, type Clock } from './constants';
-import { readCheckpoint } from './consumer_loop';
+import { readCheckpoint } from './cycle_actions';
 import { requireLogInfo } from './indices';
 import { raiseFence } from './state_store';
 

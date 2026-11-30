@@ -11,21 +11,41 @@ import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
 import {
-  backoffDelay,
+  realClock,
+  run,
+  type Clock as DriverClock,
+  type StateActionMachine,
+  type Step,
+} from '@kbn/core-base-server-internal';
+import {
   CLEANUP_KEY,
   durableKey,
   errorMessage,
-  EVENTS_INDEX,
   type Clock,
   type DurableTimings,
 } from './constants';
 import { collectAbandonedCursors, runCleanup } from './cleanup';
-import { ConsumerLoop, readCheckpoint } from './consumer_loop';
-import type { ConsumerKey, DeliveryHandler } from './drain';
+import { cycleActions, storePositions } from './cycle_actions';
+import { cycleMachine, duePositions, type CycleState, type KeySnapshot } from './cycle_machine';
 import { storeEvent, type PublishInput } from './event_store';
-import { ensureIndices } from './indices';
-import { Membership } from './membership';
-import { createCursor, touchCursors } from './state_store';
+import { keyActions, type DeliveryHandler, type KeySpec } from './key_actions';
+import { initialKeyState, keyMachine, type KeyInput, type KeyState } from './key_machine';
+import {
+  initialMembership,
+  leave,
+  membershipMachine,
+  membershipRound,
+  owns,
+  type MembershipState,
+} from './membership';
+import { periodicMachine, pollMachine } from './periodic_machines';
+import { pollCheckpoint, startupActions, touchNodeCursors } from './runtime_actions';
+import { Mailbox } from './mailbox';
+import { Slots } from './slots';
+import { WakeSignal } from './wake_signal';
+import { startupMachine } from './startup_machine';
+
+export type { DeliveryHandler } from './key_actions';
 
 export interface DurableSubscription {
   readonly topic: string;
@@ -53,79 +73,81 @@ export interface DurableRuntimeOptions {
 
 const START_ATTEMPTS = 5;
 
-/** The durable pub/sub runtime of one Kibana node. */
+interface RunningKey {
+  readonly spec: KeySpec;
+  readonly mailbox: Mailbox<KeyInput>;
+  latest: KeyState;
+}
+
+/**
+ * The durable pub/sub runtime of one Kibana node: startup, then membership, cleanup, node-scope
+ * touch, checkpoint long-poll, the consumption cycle and one machine per key, each a
+ * state-action machine on Core's driver. This class only wires them and keeps their latest states.
+ */
 export class DurableRuntime {
-  private readonly keys: ConsumerKey[];
+  private readonly keys: RunningKey[];
+  private readonly keysById: ReadonlyMap<string, RunningKey>;
+  private readonly startedAt: number;
   private readonly stopController = new AbortController();
-  private readonly timers = new Set<NodeJS.Timeout>();
-  private membership: Membership | undefined;
-  private loop: ConsumerLoop | undefined;
+  private readonly wake = new WakeSignal();
+  private readonly slots: Slots;
+  private readonly driverClock: DriverClock;
+  private readonly keyRuns: Array<Promise<void>> = [];
+  private membership: MembershipState = initialMembership;
+  private cycle: CycleState | undefined;
 
   constructor(private readonly options: DurableRuntimeOptions) {
-    const { kibanaUuid, backgroundTasks } = options;
-    const now = options.clock.monotonic();
+    const { kibanaUuid, backgroundTasks, clock } = options;
+    this.driverClock = { now: () => clock.monotonic(), sleep: realClock.sleep };
+    this.slots = new Slots(options.maxConcurrentHandlers);
+    const start = clock.monotonic();
+    this.startedAt = start;
     this.keys = options.subscriptions
       .filter((s) => s.scope === 'node' || backgroundTasks)
-      .map((s) => ({
-        ...(s.scope === 'node'
-          ? {
-              key: `${durableKey(s.consumer, s.topic)}:${kibanaUuid}`,
-              node: kibanaUuid,
-              requiresOwnership: false,
-              advertised: false,
-              commitAfterDrain: false,
-            }
-          : {
-              key: durableKey(s.consumer, s.topic),
-              requiresOwnership: true,
-              advertised: true,
-              commitAfterDrain: true,
-            }),
-        scope: s.scope,
-        topic: s.topic,
-        consumer: s.consumer,
-        handler: s.handler,
-        onHistoryLost: s.onHistoryLost,
-        uuid: undefined,
-        position: -1,
-        persisted: -1,
-        persistedAt: now,
-        busy: false,
-        backoffUntil: -Infinity,
-        attempts: 0,
-        invocationStartedAt: undefined,
-        lastProgressAt: now,
-        aheadSince: undefined,
-        unsettled: undefined,
-        stopped: false,
-      }));
+      .map((s) => {
+        const node = s.scope === 'node';
+        const spec: KeySpec = {
+          key: node
+            ? `${durableKey(s.consumer, s.topic)}:${kibanaUuid}`
+            : durableKey(s.consumer, s.topic),
+          node: node ? kibanaUuid : undefined,
+          requiresOwnership: !node,
+          advertised: !node,
+          commitAfterDrain: !node,
+          ...s,
+        };
+        return { spec, mailbox: new Mailbox<KeyInput>(), latest: initialKeyState(start) };
+      });
+    this.keysById = new Map(this.keys.map((key) => [key.spec.key, key]));
   }
 
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
-    const { logger, clock, timings } = this.options;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await this.init();
-        break;
-      } catch (error) {
-        if (attempt >= START_ATTEMPTS || this.stopController.signal.aborted) {
-          logger.error(`Durable pubsub is disabled on this node: ${errorMessage(error)}`);
-          return false;
-        }
-        await this.sleep(backoffDelay(clock, attempt, 2_000, 30_000) + 1_000);
+    const { client, serverless, subscriptions, clock, kibanaUuid, logger } = this.options;
+    const nodeKeys = this.nodeKeys();
+    const actions = startupActions({
+      client,
+      serverless,
+      clusterKeys: subscriptions
+        .filter(({ scope }) => scope === 'cluster')
+        .map((s) => durableKey(s.consumer, s.topic)),
+      nodeKeys,
+      wall: () => clock.wall(),
+    });
+    let outcome: string | undefined;
+    await this.drive(
+      startupMachine(actions, { seed: kibanaUuid, maxAttempts: START_ATTEMPTS }),
+      ({ state }) => {
+        if (state.control === 'ACTIVE') outcome = 'active';
+        if (state.control === 'DISABLED') outcome = state.reason;
       }
+    );
+    if (outcome !== 'active') {
+      if (outcome !== undefined)
+        logger.error(`Durable pubsub is disabled on this node: ${outcome}`);
+      return false;
     }
-    this.every(timings.heartbeatInterval, () => this.tick());
-    if (this.options.backgroundTasks) {
-      this.every(timings.cleanupInterval, () => this.cleanup());
-    }
-    if (this.nodeKeys().length > 0) {
-      this.every(timings.touchInterval, () => this.touch());
-    }
-    if (this.keys.length > 0) {
-      void this.wakeLoop();
-    }
+    this.startBackground();
     return true;
   }
 
@@ -133,190 +155,213 @@ export class DurableRuntime {
     return storeEvent(this.options.client, input);
   }
 
+  /** Stops starting handlers, waits up to the grace for running ones, stores positions, leaves. */
   public async stop(): Promise<void> {
+    const { client, clock, timings, kibanaUuid, logger } = this.options;
     this.stopController.abort();
-    this.timers.forEach((timer) => clearTimeout(timer));
-    await this.loop?.stop();
-    await this.membership?.leave().catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(this.keyRuns),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timings.shutdownGrace);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (this.cycle) {
+      const due = duePositions(
+        this.snapshot(),
+        this.cycle.ledger,
+        clock.monotonic(),
+        this.cycleConfig(),
+        true
+      );
+      await storePositions(client, due, new Date(clock.wall()).toISOString()).catch((error) =>
+        logger.warn(`Pubsub could not store positions: ${errorMessage(error)}`)
+      );
+    }
+    await leave(client, kibanaUuid, this.membership.written).catch(() => {});
   }
 
-  private async init(): Promise<void> {
-    const { client, subscriptions, serverless, backgroundTasks, clock, timings } = this.options;
-    const { uuid } = await ensureIndices(client, serverless);
-    const checkpoint = await readCheckpoint(client);
-
-    // Heartbeats exist only for cluster-scope membership and cleanup ownership.
+  private startBackground(): void {
+    const { client, clock, timings, kibanaUuid, kibanaVersion, logger, backgroundTasks } =
+      this.options;
     if (backgroundTasks) {
-      this.membership = new Membership({
+      const round = membershipRound(
         client,
-        clock,
-        timings,
-        kibanaUuid: this.options.kibanaUuid,
-        kibanaVersion: this.options.kibanaVersion,
-        advertisedKeys: () => this.advertisedKeys(),
+        kibanaUuid,
+        kibanaVersion,
+        () => this.advertisedKeys(),
+        () => clock.wall()
+      );
+      void this.drive(membershipMachine(round, { kibanaUuid, timings }), ({ state, event }) => {
+        this.membership = state;
+        if (event.type !== 'round') return;
+        if (event.heartbeatError) logger.warn(`Pubsub heartbeat failed: ${event.heartbeatError}`);
+        if (event.viewError) logger.warn(`Pubsub membership read failed: ${event.viewError}`);
+        this.wake.wake();
       });
-      await this.membership.heartbeat();
+      void this.drive(
+        periodicMachine(() => this.cleanup(), timings.cleanupInterval),
+        ({ event }) => {
+          if (event.type === 'ran' && !event.result.ok) {
+            logger.warn(`Pubsub cleanup failed: ${event.result.error.message}`);
+          }
+        }
+      );
     }
-    // Cluster-scope cursors on every node (UI nodes publish too); node-scope ones for this node.
-    for (const s of subscriptions.filter(({ scope }) => scope === 'cluster')) {
-      await createCursor(client, { key: durableKey(s.consumer, s.topic), uuid, seqNo: checkpoint });
+    const nodeKeys = this.nodeKeys();
+    if (nodeKeys.length > 0) {
+      const touch = touchNodeCursors(client, nodeKeys, () => clock.wall());
+      void this.drive(periodicMachine(touch, timings.touchInterval), ({ event }) => {
+        if (event.type === 'ran' && !event.result.ok) {
+          logger.warn(`Pubsub could not touch node positions: ${event.result.error.message}`);
+        }
+      });
     }
-    const touchedAt = new Date(clock.wall()).toISOString();
-    for (const { key, node } of this.nodeKeys()) {
-      await createCursor(client, { key, node, uuid, seqNo: checkpoint, touchedAt });
-    }
-    // Before consuming: an existing cursor's version changes, so a racing cleanup delete fails.
-    await touchCursors(
-      client,
-      this.nodeKeys().map(({ key }) => key),
-      touchedAt
-    );
-    const membership = this.membership;
-    this.loop = new ConsumerLoop({
-      client,
-      clock,
-      timings,
-      logger: this.options.logger,
-      maxConcurrentHandlers: this.options.maxConcurrentHandlers,
-      keys: this.keys,
-      owns: (key) => membership?.owns(key) ?? false,
+    if (this.keys.length === 0) return;
+    this.keys.forEach((key) => this.keyRuns.push(this.runKey(key)));
+    const poll = pollCheckpoint(client, timings.longPollTimeout);
+    void this.drive(pollMachine(poll, kibanaUuid, timings), ({ event }) => {
+      if (event.type === 'polled' && event.advanced) this.wake.wake();
     });
-  }
-
-  private nodeKeys(): ConsumerKey[] {
-    return this.keys.filter(({ node }) => node !== undefined);
-  }
-
-  /** Refreshes `touched_at` on this node's node-scope cursors, independent of progress. */
-  private async touch(): Promise<void> {
-    const keys = this.nodeKeys().map(({ key }) => key);
-    const now = new Date(this.options.clock.wall()).toISOString();
-    await touchCursors(this.options.client, keys, now).catch((error) => {
-      this.options.logger.warn(`Pubsub could not touch node positions: ${errorMessage(error)}`);
+    const actions = cycleActions({
+      client,
+      config: this.cycleConfig(),
+      wake: this.wake,
+      signal: this.stopController.signal,
+      now: () => clock.monotonic(),
+      wall: () => clock.wall(),
+      snapshot: () => this.snapshot(),
+      mailbox: (id) => this.keyById(id).mailbox,
     });
-  }
-
-  /**
-   * Cleanup and the cluster-scope keys this background-tasks node offers. A key hung past the
-   * grace is withdrawn on its own so rendezvous moves it; cleanup is never withdrawn.
-   */
-  private advertisedKeys(): string[] {
-    const { clock, timings } = this.options;
-    const now = clock.monotonic();
-    const hungAfter = timings.handlerTimeout + timings.hungGrace;
-    const hung = new Set(
-      this.keys
-        .filter(
-          (k) => k.invocationStartedAt !== undefined && now - k.invocationStartedAt > hungAfter
-        )
-        .map((k) => k.key)
-    );
-    const offered = this.keys.filter((k) => k.advertised && !hung.has(k.key));
-    return [CLEANUP_KEY, ...offered.map((k) => k.key)];
-  }
-
-  /** Heartbeat, view refresh, no-progress warnings, and a cycle (also the fallback wake). */
-  private async tick(): Promise<void> {
-    const { logger, clock, timings } = this.options;
-    if (this.membership) {
-      await this.membership
-        .heartbeat()
-        .catch((e) => logger.warn(`Pubsub heartbeat failed: ${errorMessage(e)}`));
-      await this.membership
-        .refreshView()
-        .catch((e) => logger.warn(`Pubsub membership read failed: ${errorMessage(e)}`));
-    }
-    const now = clock.monotonic();
-    for (const key of this.keys) {
-      const stuck = key.attempts > 0 || key.invocationStartedAt !== undefined;
-      if (stuck && now - key.lastProgressAt > timings.noProgressWarning) {
+    void this.drive(cycleMachine(actions, this.cycleConfig()), ({ state, event }) => {
+      this.cycle = state;
+      if (event.type !== 'cycle') return;
+      if (event.failure) {
         logger.warn(
-          `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" is not progressing.`
+          `Pubsub cycle failed, backing off ${event.failure.delay}ms: ${event.failure.error}`
         );
-        key.lastProgressAt = now; // warn again after another interval
       }
-    }
-    this.loop?.requestCycle();
-  }
-
-  private async cleanup(): Promise<void> {
-    if (!this.membership?.owns(CLEANUP_KEY)) return;
-    const { client, logger, clock, retention, timings } = this.options;
-    try {
-      const deleted = await runCleanup({
-        client,
-        logger,
-        clock,
-        retention,
-        budget: timings.cleanupBudget,
+      event.stuck.forEach((id) => {
+        const { consumer, scope, topic } = this.keyById(id).spec;
+        logger.warn(
+          `Pubsub consumer "${consumer}" (scope: ${scope}) on topic "${topic}" is not progressing.`
+        );
       });
-      if (deleted > 0) logger.debug(`Pubsub cleanup deleted ${deleted} expired events.`);
-      const cursors = await collectAbandonedCursors({ client, logger, clock, retention });
-      if (cursors > 0) logger.debug(`Pubsub cleanup deleted ${cursors} abandoned node cursors.`);
-    } catch (error) {
-      logger.warn(`Pubsub cleanup failed: ${errorMessage(error)}`);
-    }
+    });
   }
 
-  /** Long-polls the events index checkpoint and wakes the loop when it advances (§5.1). */
-  private async wakeLoop(): Promise<void> {
-    const { client, clock, timings } = this.options;
-    const signal = this.stopController.signal;
-    let known: number | undefined;
-    let errors = 0;
-    while (!signal.aborted) {
-      try {
-        const response = await client.fleet.globalCheckpoints(
-          {
-            index: EVENTS_INDEX,
-            wait_for_advance: known !== undefined,
-            checkpoints: known !== undefined ? [known] : [],
-            timeout: `${timings.longPollTimeout}ms`,
-          },
-          { signal, requestTimeout: timings.longPollTimeout + 10_000 }
-        );
-        const checkpoint = response.global_checkpoints[0];
-        if (checkpoint !== known) this.loop?.requestCycle();
-        known = checkpoint;
-        errors = 0;
-      } catch {
-        if (signal.aborted) return;
-        errors += 1;
-        await this.sleep(
-          backoffDelay(clock, errors, timings.backpressureBase, timings.backpressureCap)
+  private runKey(key: RunningKey): Promise<void> {
+    const { client, logger, timings, kibanaUuid } = this.options;
+    const { spec } = key;
+    const actions = keyActions(spec, {
+      client,
+      logger,
+      slots: this.slots,
+      mailbox: key.mailbox,
+      handlerTimeout: timings.handlerTimeout,
+      canRun: () => this.canRun(key),
+    });
+    const machine = keyMachine(
+      actions,
+      { seed: `${kibanaUuid}\n${spec.key}`, timings },
+      key.latest
+    );
+    const name = `Pubsub consumer "${spec.consumer}" (scope: ${spec.scope}) on topic "${spec.topic}"`;
+    return this.drive(machine, ({ state, event }) => {
+      key.latest = state;
+      key.mailbox.settle();
+      if (event.type === 'changed' && event.wake) this.wake.wake();
+      if (event.type === 'failed') {
+        logger.warn(
+          `${name} failed ${event.what} (attempt ${event.attempt}), retrying in ${event.delay}ms: ${event.error}`
         );
       }
+      if (event.type === 'stopped') {
+        logger.error(
+          `${name} stopped: ${event.reason}. ` +
+            'The pubsub indices were lost or replaced; restore both or delete both and restart Kibana.'
+        );
+      }
+    });
+  }
+
+  private async cleanup(): Promise<{ deleted: number; cursors: number } | undefined> {
+    if (!this.owns(CLEANUP_KEY)) return undefined;
+    const { client, logger, clock, retention, timings } = this.options;
+    const deleted = await runCleanup({
+      client,
+      logger,
+      clock,
+      retention,
+      budget: timings.cleanupBudget,
+    });
+    const cursors = await collectAbandonedCursors({ client, logger, clock, retention });
+    if (deleted + cursors > 0)
+      logger.debug(`Pubsub cleanup deleted ${deleted} events and ${cursors} node cursors.`);
+    return { deleted, cursors };
+  }
+
+  /** Runs a machine until it ends or the runtime stops, reporting each step. */
+  private async drive<S, R, E>(
+    machine: StateActionMachine<S, R, E>,
+    onStep: (step: Step<S, E | { type: 'initial' }>) => void
+  ): Promise<void> {
+    for await (const step of run(machine, this.driverClock, this.stopController.signal)) {
+      onStep(step);
     }
   }
 
-  private every(interval: number, fn: () => Promise<void>): void {
-    const run = async () => {
-      await fn();
-      if (!this.stopController.signal.aborted) schedule();
-    };
-    const schedule = () => {
-      const timer = setTimeout(() => {
-        this.timers.delete(timer);
-        void run();
-      }, interval);
-      this.timers.add(timer);
-    };
-    schedule();
+  private owns(key: string): boolean {
+    const { kibanaUuid, timings, clock } = this.options;
+    return owns(this.membership, key, this.advertisedKeys(), clock.monotonic(), {
+      kibanaUuid,
+      timings,
+    });
   }
 
-  /** Resolves after `ms`, or at once when stopping. */
-  private sleep(ms: number): Promise<void> {
-    const signal = this.stopController.signal;
-    return new Promise((resolve) => {
-      const done = () => {
-        clearTimeout(timer);
-        this.timers.delete(timer);
-        signal.removeEventListener('abort', done);
-        resolve();
-      };
-      const timer = setTimeout(done, ms);
-      this.timers.add(timer);
-      signal.addEventListener('abort', done, { once: true });
+  private canRun({ spec, latest }: RunningKey): boolean {
+    return latest.control.type !== 'STOPPED' && (!spec.requiresOwnership || this.owns(spec.key));
+  }
+
+  /** Cleanup and the cluster-scope keys this node offers; a key hung past the grace is withdrawn. */
+  private advertisedKeys(): string[] {
+    const { clock, timings, backgroundTasks } = this.options;
+    if (!backgroundTasks) return [];
+    const now = clock.monotonic();
+    const offered = this.keys.filter(({ spec, latest: { control } }) => {
+      const hung = control.type === 'HUNG' && now - control.since > timings.hungGrace;
+      return spec.advertised && !hung;
     });
+    return [CLEANUP_KEY, ...offered.map(({ spec }) => spec.key)];
+  }
+
+  private snapshot(): KeySnapshot[] {
+    return this.keys.map((key) => {
+      const { spec, mailbox, latest } = key;
+      const idle = latest.control.type === 'IDLE' || latest.control.type === 'AHEAD';
+      return {
+        id: spec.key,
+        topic: spec.topic,
+        node: spec.node,
+        commitAfterDrain: spec.commitAfterDrain,
+        runnable: this.canRun(key),
+        ready: idle && !mailbox.full,
+        state: latest,
+      };
+    });
+  }
+
+  private cycleConfig() {
+    const { kibanaUuid, timings } = this.options;
+    return { seed: kibanaUuid, timings, startedAt: this.startedAt };
+  }
+
+  private keyById(id: string): RunningKey {
+    return this.keysById.get(id) as RunningKey;
+  }
+
+  private nodeKeys(): KeySpec[] {
+    return this.keys.filter(({ spec }) => spec.node !== undefined).map(({ spec }) => spec);
   }
 }

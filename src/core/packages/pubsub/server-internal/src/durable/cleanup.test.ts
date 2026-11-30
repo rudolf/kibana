@@ -14,7 +14,7 @@ import type { Clock } from './constants';
 
 const NOW = Date.parse('2026-01-10T00:00:00Z');
 const DAY = 24 * 3600_000;
-const clock: Clock = { monotonic: () => 0, wall: () => NOW, random: () => 0 };
+const clock: Clock = { monotonic: () => 0, wall: () => NOW };
 
 const setup = (acceptedAt: string[], uuids = ['u1', 'u1']) => {
   const client = elasticsearchClientMock.createElasticsearchClient();
