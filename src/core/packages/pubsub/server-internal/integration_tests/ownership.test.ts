@@ -158,26 +158,52 @@ describe('durable pubsub ownership and failover', () => {
   });
 
   it('only duplicates, never skips, while views disagree', async () => {
-    const names = consumers(4);
+    const names = consumers(8);
+    // A key `a` owns in its view; `b`, whose view never loads, also claims it.
+    const shared = names.find((n) => ownerOf(n, ['a', 'b']) === 'a') as string;
+    // Both nodes must be inside the handler for the first event before either finishes it, so the
+    // disagreement yields a duplicate whatever the commit timing.
+    const entered = new Set<string>();
+    let openBarrier: () => void = () => {};
+    const barrier = new Promise<void>((resolve) => {
+      openBarrier = resolve;
+    });
     const log: Delivery[] = [];
     const make = (name: string) =>
-      node({ name, subscriptions: names.map((c) => recordingSubscription(name, c, log)) });
+      node({
+        name,
+        subscriptions: names.map((c) =>
+          recordingSubscription(name, c, log, {
+            before: async (event) => {
+              if (c !== shared || event.id !== 'e0000') return;
+              entered.add(name);
+              if (entered.size === 2) openBarrier();
+              await barrier;
+            },
+          })
+        ),
+      });
     const a = make('a');
     const b = make('b');
-    b.faults.fail = (api) => api === 'search'; // b never loads a view: it owns every key
+    b.faults.fail = (api) => api === 'search'; // b never loads a view: it claims every key
     await startAll(a, b);
     await sleep(4_000);
     for (const id of range(20)) await publish(a, id);
-    await waitFor(() => names.every((n) => idsOf(log, n, 'b').length >= 20));
+    await waitFor(() => names.every((n) => new Set(idsOf(log, n)).size === 20));
     await sleep(1_000);
     for (const n of names) {
-      expect([...new Set(idsOf(log, n))].sort()).toEqual(range(20));
+      expect([...new Set(idsOf(log, n))].sort()).toEqual(range(20)); // no skips
       for (const nodeName of ['a', 'b']) {
         const seen = idsOf(log, n, nodeName);
-        expect(seen).toEqual([...seen].sort());
+        expect(seen).toEqual([...seen].sort()); // in order on each node
       }
     }
-    expect(log.some((entry) => entry.node === 'a')).toBe(true);
+    // The disagreement produced a duplicate on the shared key.
+    expect(idsOf(log, shared, 'a')).toContain('e0000');
+    expect(idsOf(log, shared, 'b')).toContain('e0000');
+    // Keys only b claims are handled by b alone.
+    const bOnly = names.filter((n) => ownerOf(n, ['a', 'b']) === 'b');
+    expect(bOnly.every((n) => idsOf(log, n, 'a').length === 0)).toBe(true);
   });
 
   it('does not steal keys during a view outage longer than the liveness timeout', async () => {
