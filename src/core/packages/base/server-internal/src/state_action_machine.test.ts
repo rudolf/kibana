@@ -15,7 +15,7 @@ import {
   type ActionResult,
   type Step,
 } from './state_action_machine';
-import { take, virtualClock } from './state_action_machine.test_helpers';
+import { take, virtualClock } from './virtual_clock';
 
 describe('realClock', () => {
   it('resolves a sleep early, rather than rejecting, once the signal aborts', async () => {

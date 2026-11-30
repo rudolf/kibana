@@ -20,8 +20,8 @@ import {
   type NodesVersionState,
 } from './nodes_version';
 import type { NodesInfo } from './nodes_version_compatibility';
-import { run, type InitialEvent } from './state_action_machine';
-import { virtualClock } from './state_action_machine.test_helpers';
+import { run, type InitialEvent } from '@kbn/core-base-server-internal';
+import { virtualClock } from '@kbn/core-base-server-internal';
 
 const KIBANA = '8.10.0';
 const baseConfig: NodesVersionConfig = {
