@@ -249,7 +249,8 @@ export class DurableRuntime {
       return `Pubsub consumer "${spec?.consumer}" (scope: ${spec?.scope}) on topic "${spec?.topic}"`;
     };
     if (failure) {
-      logger.warn(`Pubsub cycle failed, backing off ${failure.delay}ms: ${failure.error}`);
+      const backoff = failure.delay > 0 ? `, backing off ${failure.delay}ms` : '';
+      logger.warn(`Pubsub cycle failed${backoff}: ${failure.error}`);
     }
     stopped?.forEach(({ id, reason }) =>
       logger.error(
