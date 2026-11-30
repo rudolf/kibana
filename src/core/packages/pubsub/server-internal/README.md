@@ -18,10 +18,12 @@ value on any cleaning node wins), `pubsub.durable.maxConcurrentHandlers` (5).
 
 Operations:
 
-- Restore `.kibana-pubsub-events` and `.kibana-pubsub-state` together or neither. If the events
-  index is missing while consumer positions exist, durable is disabled on the node (logged); to
-  start over, delete both indices.
-- Node-scope positions of a `kibana.uuid` whose node doc is gone or older than retention are
-  deleted by cleanup; such a node then starts at the newest event.
-- Unsupported: duplicated `kibana.uuid` (cloned data directories); restoring into an existing closed index or forcing stale/empty primaries on the
-  events index (the index UUID stays the same while history changes).
+- Storage is two aliases, `.kibana-pubsub-events` and `.kibana-pubsub-state`, created together on
+  first use. Every write sets `require_alias`, so nothing is auto-created. If only one exists,
+  durable pub/sub is disabled on the node (logged). If an index is replaced or its history
+  regresses, affected consumers stop with an error. Restore both indices or delete both, then
+  restart Kibana.
+- Node-scope positions not touched for longer than retention are deleted by cleanup (running
+  nodes touch theirs at least hourly); a `kibana.uuid` returning after that starts at the newest
+  event.
+- Unsupported: duplicated `kibana.uuid` (cloned data directories).
