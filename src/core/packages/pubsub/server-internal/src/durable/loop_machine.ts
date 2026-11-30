@@ -166,10 +166,8 @@ const delivered = (
       failed.push({ id: outcome.id, ...outcome.failure, attempt, delay: next.delay });
     }
   }
-  // Work cut short by the deadline or a lost ownership: read again at once.
-  const unfinished = outcomes.some(
-    ({ completed, failure, recoveredTo }) => !completed && !failure && recoveredTo === undefined
-  );
+  // Work cut short (deadline, lost ownership) or history recovered: read again at once.
+  const unfinished = outcomes.some(({ completed, failure }) => !completed && !failure);
   const options = { more: state.more || unfinished, failure: state.failure, final: stopping };
   return toCommit({ ...state, keys }, options, { failed, delivered: { duration, slowest } });
 };

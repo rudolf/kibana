@@ -71,10 +71,14 @@ export interface PubSubHandlerContext {
  * publisher's request is not forwarded.
  *
  * - Non-durable topics: a rejection is logged and the event is dropped for that consumer.
- * - Durable topics: a rejection (or a 30s timeout) is retried at the head of the consumer's log
- *   with backoff; later events wait, so an event the handler can never process stalls it (on every
- *   node, for `scope: 'node'`) until retention passes it. Delivery is at least once, so handlers
- *   must be idempotent and tolerate an older event arriving after a newer one was handled again.
+ * - Durable topics: handlers must be cheap side effects (update a document, schedule a task,
+ *   notify a stream); start long work elsewhere and return. A rejection (or a 5s timeout) is
+ *   retried at the head of the consumer's log with backoff; later events wait, so an event the
+ *   handler can never process stalls it (on every node, for `scope: 'node'`) until retention
+ *   passes it. A slow handler delays other consumers on its node by at most the timeout per
+ *   delivery round; a failing or hung one blocks only its own consumer. Delivery is at least
+ *   once, so handlers must be idempotent and tolerate an older event arriving after a newer one
+ *   was handled again.
  *
  * @public
  */

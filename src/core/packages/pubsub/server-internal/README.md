@@ -11,7 +11,14 @@ Pub/sub service implementation.
   are stored at most every 60s and on shutdown). No local queue: subscribers on the publishing
   node also wait for the loop (~1–2s). A poison event stalls a node-scope consumer on every node
   until fixed or past retention. See `src/durable/` and the design "Coordination-free consumer
-  runtime" (v3).
+  runtime" (v4, §14).
+- Handlers are cheap side effects. Each node runs one consumption loop (`WAIT → READ → SEARCH →
+  DELIVER → COMMIT`): DELIVER invokes up to `maxConcurrentHandlers` consumers in parallel and
+  waits for them, starting nothing after ~1.5s; a handler times out after 5s, frees its slot, and
+  its consumer is held until the invocation settles (a cluster-scope one moves to another node if
+  that takes over a minute). So a slow handler delays other consumers on its node by at most 5s
+  per round; a failing or hung one blocks only its own consumer. A DELIVER longer than 2s is
+  logged with its slowest consumer. Cluster-scope positions are stored right after delivery.
 
 Configuration: `pubsub.durable.enabled` (false), `pubsub.durable.retention` (7d; the shortest
 value on any cleaning node wins), `pubsub.durable.maxConcurrentHandlers` (5).

@@ -87,21 +87,24 @@ const searchBody = (
   _source: EVENT_FIELDS,
 });
 
+/** Wraps an action: a failure becomes a result, and every result carries the facts. */
+export const withFacts =
+  (stop: AbortSignal, random: () => number) =>
+  (perform: (signal?: AbortSignal) => Promise<LoopOutput>): Action<LoopResult> =>
+  async (signal) => {
+    let output: LoopOutput;
+    try {
+      output = await perform(signal);
+    } catch (error) {
+      output = { type: 'failed', error: errorMessage(error) };
+    }
+    return { ...output, stopping: stop.aborted, sample: random() };
+  };
+
 /** The ES and handler side of the consumption machine. Actions report failures as results. */
 export const loopActions = (deps: LoopActionDeps): LoopActions => {
   const { client, config } = deps;
-  const guard =
-    (perform: (signal?: AbortSignal) => Promise<LoopOutput>): Action<LoopResult> =>
-    async (signal) => {
-      let output: LoopOutput;
-      try {
-        output = await perform(signal);
-      } catch (error) {
-        output = { type: 'failed', error: errorMessage(error) };
-      }
-      return { ...output, stopping: deps.stop.aborted, sample: deps.random() };
-    };
-
+  const guard = withFacts(deps.stop, deps.random);
   return {
     wait: (pause, idle) =>
       guard(async () => {
