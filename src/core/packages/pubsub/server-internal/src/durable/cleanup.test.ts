@@ -9,7 +9,7 @@
 
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
 import { loggerMock } from '@kbn/logging-mocks';
-import { runCleanup } from './cleanup';
+import { collectAbandonedCursors, runCleanup } from './cleanup';
 import type { Clock } from './constants';
 
 const NOW = Date.parse('2026-01-10T00:00:00Z');
@@ -89,5 +89,70 @@ describe('runCleanup', () => {
     await expect(run(client)).resolves.toBe(0);
     expect(client.update).toHaveBeenCalled();
     expect(client.bulk).not.toHaveBeenCalled();
+  });
+});
+
+describe('collectAbandonedCursors', () => {
+  const cursorHits = (nodes: string[]) =>
+    ({
+      hits: {
+        hits: nodes.map((node, i) => ({
+          _id: `cursor:p.c:orders:${node}`,
+          _seq_no: 10 + i,
+          _primary_term: 1,
+          _source: { node },
+        })),
+      },
+    } as never);
+
+  it('deletes cursors of absent or stale nodes only, conditionally on the version read', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    client.search.mockResolvedValue(cursorHits(['gone', 'stale', 'live', 'broken']));
+    client.mget.mockResolvedValue({
+      docs: [
+        { _id: 'node:gone', found: false },
+        { _id: 'node:stale', found: true, _source: { last_seen: iso(NOW - 8 * DAY) } },
+        { _id: 'node:live', found: true, _source: { last_seen: iso(NOW - 6 * DAY) } },
+        { _id: 'node:broken', error: { type: 'x', reason: 'y' } },
+      ],
+    } as never);
+    client.bulk.mockResolvedValue({ items: [{ delete: {} }, { delete: {} }] } as never);
+
+    await expect(
+      collectAbandonedCursors({ client, logger: loggerMock.create(), clock, retention: 7 * DAY })
+    ).resolves.toBe(2);
+    // Cursors are read before the node docs.
+    expect(client.search.mock.invocationCallOrder[0]).toBeLessThan(
+      client.mget.mock.invocationCallOrder[0]
+    );
+    expect(client.bulk).toHaveBeenCalledWith({
+      operations: [
+        {
+          delete: {
+            _index: '.kibana-pubsub-state',
+            _id: 'cursor:p.c:orders:gone',
+            if_seq_no: 10,
+            if_primary_term: 1,
+          },
+        },
+        {
+          delete: {
+            _index: '.kibana-pubsub-state',
+            _id: 'cursor:p.c:orders:stale',
+            if_seq_no: 11,
+            if_primary_term: 1,
+          },
+        },
+      ],
+    });
+  });
+
+  it('does nothing without node-scope cursors', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    client.search.mockResolvedValue(cursorHits([]));
+    await expect(
+      collectAbandonedCursors({ client, logger: loggerMock.create(), clock, retention: DAY })
+    ).resolves.toBe(0);
+    expect(client.mget).not.toHaveBeenCalled();
   });
 });

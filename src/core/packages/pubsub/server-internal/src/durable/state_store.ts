@@ -90,7 +90,12 @@ export const createCursor = async (
   client: ElasticsearchClient,
   { key, uuid, seqNo, node }: CursorPosition
 ): Promise<boolean> => {
-  const document: CursorDoc = { type: 'cursor', index_uuid: uuid, seq_no: seqNo, ...(node ? { node } : {}) };
+  const document: CursorDoc = {
+    type: 'cursor',
+    index_uuid: uuid,
+    seq_no: seqNo,
+    ...(node ? { node } : {}),
+  };
   try {
     await client.create({ index: STATE_INDEX, id: cursorId(key), document });
     return true;

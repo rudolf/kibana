@@ -192,9 +192,11 @@ const recoverHistory = async (
   }
   key.attempts = 0;
   ctx.logger.error(
-    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" lost events (reason: ${
-      lost.reason
-    }, from: ${lost.fromSeqNo ?? 'n/a'}, to: ${lost.toSeqNo ?? 'n/a'}) and continues after them.`
+    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${
+      key.topic
+    }" lost events (reason: ${lost.reason}, from: ${lost.fromSeqNo ?? 'n/a'}, to: ${
+      lost.toSeqNo ?? 'n/a'
+    }) and continues after them.`
   );
   ctx.requestCycle();
 };

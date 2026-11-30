@@ -101,7 +101,7 @@ describe('durable pubsub delivery', () => {
         {
           topic: 'orders',
           consumer: 'test.big',
-          delivery: 'durable',
+          scope: 'cluster',
           handler: (event) => {
             received.push(event);
           },
@@ -116,18 +116,18 @@ describe('durable pubsub delivery', () => {
     expect(received[0].publisher).toBe('test');
   });
 
-  it('broadcasts to every node with the subscription, including a UI-role node', async () => {
+  it('delivers node-scope events on every node with the subscription, including a UI-role node', async () => {
     const log: Delivery[] = [];
     const ui = createNode({
       name: 'ui',
       client,
       backgroundTasks: false,
-      subscriptions: [recordingSubscription('ui', 'test.cache', log, { delivery: 'broadcast' })],
+      subscriptions: [recordingSubscription('ui', 'test.cache', log, { scope: 'node' })],
     });
     const bt = createNode({
       name: 'bt',
       client,
-      subscriptions: [recordingSubscription('bt', 'test.cache', log, { delivery: 'broadcast' })],
+      subscriptions: [recordingSubscription('bt', 'test.cache', log, { scope: 'node' })],
     });
     await start(ui, bt);
     for (const id of range(5)) {

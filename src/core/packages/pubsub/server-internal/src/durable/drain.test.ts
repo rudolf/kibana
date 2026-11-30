@@ -15,12 +15,12 @@ import type { StoredEvent } from './event_store';
 
 const clock: Clock = { monotonic: () => 0, wall: () => 0, random: () => 0.5 };
 
-const createKey = (
-  handler: DeliveryHandler,
-  kind: 'durable' | 'broadcast' = 'durable'
-): ConsumerKey => ({
+const createKey = (handler: DeliveryHandler): ConsumerKey => ({
   key: 'p.c:orders',
-  kind,
+  scope: 'cluster',
+  requiresOwnership: true,
+  advertised: true,
+  commitAfterDrain: true,
   topic: 'orders',
   consumer: 'p.c',
   handler,
@@ -106,23 +106,6 @@ describe('runWork', () => {
         }),
       })
     );
-  });
-
-  it('logs and skips a failing broadcast event', async () => {
-    const key = createKey((event) => {
-      if (event.id === 'e5') throw new Error('boom');
-    }, 'broadcast');
-    const ctx = createContext();
-    await runWork(ctx, {
-      type: 'events',
-      key,
-      uuid: 'u1',
-      events: events([5, 7]),
-      scannedTo: 7,
-      more: false,
-    });
-    expect(key.position).toBe(7);
-    expect(ctx.logger.error).toHaveBeenCalled();
   });
 
   it('does not start a handler for a key this node no longer owns', async () => {

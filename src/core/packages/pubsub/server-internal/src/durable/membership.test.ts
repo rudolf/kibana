@@ -53,7 +53,7 @@ describe('Membership', () => {
       client,
       clock,
       timings: DEFAULT_TIMINGS,
-      instanceId: 'me',
+      kibanaUuid: 'me',
       kibanaVersion: '9.7.0',
       advertisedKeys: () => keys,
     });
@@ -148,10 +148,20 @@ describe('Membership', () => {
     expect(membership.owns(key)).toBe(true);
   });
 
-  it('deletes its own doc on leave and tolerates a missing doc', async () => {
+  it('deletes its own doc on leave, conditional on its last heartbeat', async () => {
     const { client, membership } = setup([]);
-    client.delete.mockRejectedValueOnce({ meta: { statusCode: 404 } });
+    await membership.leave();
+    expect(client.delete).not.toHaveBeenCalled();
+
+    client.index.mockResolvedValueOnce({ _seq_no: 7, _primary_term: 2 } as never);
+    await membership.heartbeat();
+    client.delete.mockRejectedValueOnce({ meta: { statusCode: 409 } });
     await expect(membership.leave()).resolves.toBeUndefined();
-    expect(client.delete).toHaveBeenCalledWith({ index: '.kibana-pubsub-state', id: 'node:me' });
+    expect(client.delete).toHaveBeenCalledWith({
+      index: '.kibana-pubsub-state',
+      id: 'node:me',
+      if_seq_no: 7,
+      if_primary_term: 2,
+    });
   });
 });

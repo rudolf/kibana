@@ -115,7 +115,9 @@ export const collectAbandonedCursors = async ({
     _source: ['node'],
   });
   const cursors = response.hits.hits.flatMap(({ _id, _seq_no, _primary_term, _source }) =>
-    _id && _source?.node ? [{ id: _id, node: _source.node, seqNo: _seq_no, term: _primary_term }] : []
+    _id && _source?.node
+      ? [{ id: _id, node: _source.node, seqNo: _seq_no, term: _primary_term }]
+      : []
   );
   if (cursors.length === 0) return 0;
 

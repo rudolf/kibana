@@ -128,7 +128,9 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
 
     this.subscriptions
       .filter(({ topic }) => this.topics.has(topic))
-      .forEach(({ consumer, topic, scope, onHistoryLost }) => this.assertScope(consumer, topic, scope, onHistoryLost));
+      .forEach(({ consumer, topic, scope, onHistoryLost }) =>
+        this.assertScope(consumer, topic, scope, onHistoryLost)
+      );
 
     this.phase = 'started';
     this.durable = this.startDurable(deps).catch((error) => {
@@ -192,8 +194,11 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       retention: config.durable.retention.asMilliseconds(),
       maxConcurrentHandlers: config.durable.maxConcurrentHandlers,
       kibanaVersion: this.coreContext.env.packageInfo.version,
-      subscriptions: this.subscriptions.flatMap(({ scope, topic, consumer, handler, onHistoryLost }) =>
-        scope && this.durableTopics.has(topic) ? [{ scope, topic, consumer, handler, onHistoryLost }] : []
+      subscriptions: this.subscriptions.flatMap(
+        ({ scope, topic, consumer, handler, onHistoryLost }) =>
+          scope && this.durableTopics.has(topic)
+            ? [{ scope, topic, consumer, handler, onHistoryLost }]
+            : []
       ),
     });
     return (await runtime.start()) ? runtime : undefined;

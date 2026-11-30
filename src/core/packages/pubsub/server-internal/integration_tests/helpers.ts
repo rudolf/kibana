@@ -136,6 +136,8 @@ export interface NodeOptions {
   readonly retention?: number;
   readonly timings?: Partial<DurableTimings>;
   readonly maxConcurrentHandlers?: number;
+  /** Defaults to `name`; reuse it to simulate a restart in place. */
+  readonly kibanaUuid?: string;
 }
 
 export const createNode = ({
@@ -146,6 +148,7 @@ export const createNode = ({
   retention = 7 * 24 * 3600_000,
   timings = {},
   maxConcurrentHandlers = 5,
+  kibanaUuid = name,
 }: NodeOptions): TestNode => {
   const calls = new Map<string, number>();
   const faults: Faults = { killed: false };
@@ -161,7 +164,7 @@ export const createNode = ({
     serverless: false,
     backgroundTasks,
     subscriptions,
-    instanceId: name,
+    kibanaUuid,
   });
   return { name, runtime, calls, faults, logger };
 };
@@ -183,7 +186,7 @@ export const recordingSubscription = (
   consumer: string,
   log: Delivery[],
   options: {
-    delivery?: 'durable' | 'broadcast';
+    scope?: 'cluster' | 'node';
     topic?: string;
     before?: Handler;
     lost?: PubSubHistoryLost[];
@@ -191,7 +194,7 @@ export const recordingSubscription = (
 ): DurableSubscription => ({
   topic: options.topic ?? TOPIC,
   consumer,
-  delivery: options.delivery ?? 'durable',
+  scope: options.scope ?? 'cluster',
   handler: async (event, context) => {
     await options.before?.(event, context);
     log.push({ node, consumer, id: event.id, attempt: context.attempt });
