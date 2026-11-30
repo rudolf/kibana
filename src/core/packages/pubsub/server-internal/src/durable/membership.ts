@@ -49,6 +49,8 @@ export class Membership {
   private lastAck: number | undefined;
   private firstAck: number | undefined;
   private peers = new Map<string, Peer>();
+  /** Monotonic time of the last successful, complete view read; peers age only up to it. */
+  private viewAt = -Infinity;
   /** Version of this node's last acknowledged heartbeat, for a conditional `leave`. */
   private written: { seqNo: number; primaryTerm: number } | undefined;
 
@@ -63,7 +65,12 @@ export class Membership {
       last_seen: new Date(clock.wall()).toISOString(),
       kibana_version: kibanaVersion,
     };
-    const response = await client.index({ index: STATE_INDEX, id: nodeId(kibanaUuid), document });
+    const response = await client.index({
+      index: STATE_INDEX,
+      id: nodeId(kibanaUuid),
+      document,
+      require_alias: true,
+    });
     const { _seq_no: seqNo, _primary_term: primaryTerm } = response;
     this.written =
       seqNo !== undefined && primaryTerm !== undefined ? { seqNo, primaryTerm } : undefined;
@@ -84,8 +91,14 @@ export class Membership {
       query: { term: { type: 'node' } },
       size: 10_000,
       seq_no_primary_term: true,
+      track_total_hits: true,
       _source: ['keys', 'last_seen'],
     });
+    const { total } = response.hits;
+    const count = typeof total === 'number' ? total : total?.value ?? 0;
+    if (count > response.hits.hits.length) {
+      throw new Error('incomplete membership view');
+    }
     const now = clock.monotonic();
     const next = new Map<string, Peer>();
     for (const hit of response.hits.hits) {
@@ -102,6 +115,7 @@ export class Membership {
       next.set(id, { seqNo, changedAt, keys: new Set(hit._source.keys) });
     }
     this.peers = next;
+    this.viewAt = now;
   }
 
   /** Only a node whose heartbeat was recently acknowledged starts handlers. */
@@ -127,11 +141,11 @@ export class Membership {
     if (!this.isActive() || !this.options.advertisedKeys().includes(key)) {
       return false;
     }
-    const { clock, timings, kibanaUuid } = this.options;
-    const now = clock.monotonic();
+    const { timings, kibanaUuid } = this.options;
     const mine = rendezvousScore(key, kibanaUuid);
     for (const [id, peer] of this.peers) {
-      const alive = now - peer.changedAt < timings.peerLivenessTimeout;
+      // A failed view read does not age peers: a view outage never steals keys.
+      const alive = this.viewAt - peer.changedAt < timings.peerLivenessTimeout;
       if (alive && peer.keys.has(key) && rendezvousScore(key, id) > mine) {
         return false;
       }

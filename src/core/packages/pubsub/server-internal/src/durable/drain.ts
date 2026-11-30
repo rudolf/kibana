@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import type {
   PubSubEvent,
@@ -18,8 +17,7 @@ import type {
 } from '@kbn/core-pubsub-server';
 import { backoffDelay, errorMessage, type Clock, type DurableTimings } from './constants';
 import type { StoredEvent } from './event_store';
-import { invokeWithTimeout } from './invoke';
-import { recordRetry } from './state_store';
+import { invokeWithTimeout, type InvokeResult } from './invoke';
 
 export type DeliveryHandler = (
   event: PubSubEvent<unknown>,
@@ -31,7 +29,7 @@ export interface ConsumerKey {
   /** `<consumer>:<topic>` (cluster scope) or `<consumer>:<topic>:<kibana.uuid>` (node scope); the cursor id suffix. */
   readonly key: string;
   readonly scope: PubSubScope;
-  /** Node scope: this node's `kibana.uuid`, stored on the cursor for GC. */
+  /** Node scope: this node's `kibana.uuid`, stored on the cursor. */
   readonly node?: string;
   /** Runs only while this node is the rendezvous owner (cluster scope). */
   readonly requiresOwnership: boolean;
@@ -50,14 +48,19 @@ export interface ConsumerKey {
   /** Last cursor value known to be stored. */
   persisted: number;
   persistedAt: number;
-  /** Queued or running work; excluded from cycles. */
+  /** Queued or running work, or an invocation that timed out and has not settled; excluded from cycles. */
   busy: boolean;
+  /** Set while a timed-out invocation has not settled: the key stays blocked, the slot is free. */
+  unsettled: Promise<void> | undefined;
+  /** Stopped with an error (log identity mismatch, missing cursor, or `C > G`); never runs again. */
+  stopped: boolean;
   backoffUntil: number;
   /** Consecutive failures at the head (handler or history-lost hook). */
   attempts: number;
   invocationStartedAt: number | undefined;
   lastProgressAt: number;
-  regressionSince: number | undefined;
+  /** Since when the cursor has been above the checkpoint. */
+  aheadSince: number | undefined;
 }
 
 export type WorkItem =
@@ -75,12 +78,11 @@ export type WorkItem =
       readonly type: 'lost';
       readonly key: ConsumerKey;
       readonly lost: PubSubHistoryLost;
-      /** Moves the cursor to the recovery target. */
+      /** Moves the cursor to the fence. */
       readonly recover: () => Promise<void>;
     };
 
 export interface DrainContext {
-  readonly client: ElasticsearchClient;
   readonly logger: Logger;
   readonly clock: Clock;
   readonly timings: DurableTimings;
@@ -112,6 +114,27 @@ const fail = (ctx: DrainContext, key: ConsumerKey, what: string, error: string):
   ctx.requestCycle(delay);
 };
 
+/** Runs one invocation; a timed-out one keeps the key blocked (not the slot) until it settles. */
+const invoke = async (
+  ctx: DrainContext,
+  key: ConsumerKey,
+  fn: (signal: AbortSignal) => unknown
+): Promise<InvokeResult> => {
+  key.invocationStartedAt = ctx.clock.monotonic();
+  const result = await invokeWithTimeout(fn, ctx.timings.handlerTimeout, ctx.stopSignal);
+  if (!result.ok && result.settled) {
+    key.unsettled = result.settled.then(() => {
+      key.invocationStartedAt = undefined;
+      key.unsettled = undefined;
+      key.busy = false;
+      ctx.requestCycle();
+    });
+  } else {
+    key.invocationStartedAt = undefined;
+  }
+  return result;
+};
+
 const drainEvents = async (
   ctx: DrainContext,
   item: Extract<WorkItem, { type: 'events' }>
@@ -130,23 +153,11 @@ const drainEvents = async (
     }
     const stored = events[index];
     const attempt = key.attempts + 1;
-    key.invocationStartedAt = ctx.clock.monotonic();
-    const result = await invokeWithTimeout(
-      (signal) => key.handler(toEvent(stored), { signal, attempt }),
-      ctx.timings.handlerTimeout,
-      ctx.stopSignal
+    const result = await invoke(ctx, key, (signal) =>
+      key.handler(toEvent(stored), { signal, attempt })
     );
-    key.invocationStartedAt = undefined;
-
     if (!result.ok) {
       fail(ctx, key, `handling event "${stored.id}"`, result.error);
-      void recordRetry(
-        ctx.client,
-        { key: key.key, uuid, seqNo: key.persisted },
-        stored.seqNo,
-        key.attempts,
-        result.error
-      ).catch(() => {});
       break;
     }
     key.attempts = 0;
@@ -172,18 +183,17 @@ const recoverHistory = async (
     return;
   }
   if (hook) {
-    key.invocationStartedAt = ctx.clock.monotonic();
-    const result = await invokeWithTimeout(
-      (signal) => hook(lost, { signal }),
-      ctx.timings.handlerTimeout,
-      ctx.stopSignal
-    );
-    key.invocationStartedAt = undefined;
+    const result = await invoke(ctx, key, (signal) => hook(lost, { signal }));
     if (!result.ok) {
       fail(ctx, key, 'its history-lost hook', result.error);
       return;
     }
   }
+  // Logged before the cursor moves, so a crash in between still leaves a record.
+  ctx.logger.error(
+    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" lost events ` +
+      `${lost.fromSeqNo}..${lost.toSeqNo} to retention and continues after them.`
+  );
   try {
     await recover();
   } catch (error) {
@@ -191,17 +201,10 @@ const recoverHistory = async (
     return;
   }
   key.attempts = 0;
-  ctx.logger.error(
-    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${
-      key.topic
-    }" lost events (reason: ${lost.reason}, from: ${lost.fromSeqNo ?? 'n/a'}, to: ${
-      lost.toSeqNo ?? 'n/a'
-    }) and continues after them.`
-  );
   ctx.requestCycle();
 };
 
-/** Runs one ready-queue item. The key stays busy only if the item was re-queued. */
+/** Runs one ready-queue item. The key stays busy if the item was re-queued or an invocation is unsettled. */
 export const runWork = async (ctx: DrainContext, item: WorkItem): Promise<void> => {
   let requeued = false;
   try {
@@ -211,6 +214,6 @@ export const runWork = async (ctx: DrainContext, item: WorkItem): Promise<void> 
       await recoverHistory(ctx, item);
     }
   } finally {
-    item.key.busy = requeued;
+    item.key.busy = requeued || item.key.unsettled !== undefined;
   }
 };

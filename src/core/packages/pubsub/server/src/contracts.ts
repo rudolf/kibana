@@ -89,8 +89,8 @@ export type PubSubHandler<TData> = (
  * - `cluster`: once in the cluster, on (usually) one Kibana node with the background tasks role.
  * - `node`: once on every Kibana node that has the subscription, UI nodes included. Each node keeps
  *   its own position: a restart that keeps `path.data` (same `kibana.uuid`) resumes and replays what
- *   it missed; a new `kibana.uuid` starts at the newest event. A node returning after more than the
- *   retention period may get `onHistoryLost` and the retained backlog, or start at the newest event.
+ *   it missed; a new `kibana.uuid` starts at the newest event, and so does a node that was away
+ *   longer than the retention period (its position is collected).
  *
  * Both scopes save positions, retry at the head and call `onHistoryLost`. A new position starts at
  * the newest event. Events reach subscribers through Elasticsearch, including on the publishing
@@ -101,20 +101,16 @@ export type PubSubHandler<TData> = (
 export type PubSubScope = 'cluster' | 'node';
 
 /**
- * Why a durable consumer cannot receive some events.
- *
- * - `retention`: events in `fromSeqNo..toSeqNo` were deleted by retention before the consumer handled them.
- * - `log_replaced`: the event index was replaced; events after `fromSeqNo` of the old log are lost.
- * - `checkpoint_regression`: Elasticsearch lost acknowledged writes in `fromSeqNo..toSeqNo` (events
- *   the consumer may already have handled); the consumer continues from the log's current end.
- * - `state_lost`: the consumer position was lost; the consumer restarts at the newest event.
+ * Events a durable consumer will not receive: retention deleted `fromSeqNo..toSeqNo` before the
+ * consumer handled them. Losing or replacing the pub/sub indices is not reported here: the
+ * consumer stops with an error and an operator restores the indices.
  *
  * @public
  */
 export interface PubSubHistoryLost {
-  readonly reason: 'retention' | 'log_replaced' | 'checkpoint_regression' | 'state_lost';
-  readonly fromSeqNo?: number;
-  readonly toSeqNo?: number;
+  readonly reason: 'retention';
+  readonly fromSeqNo: number;
+  readonly toSeqNo: number;
 }
 
 /**

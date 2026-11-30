@@ -10,11 +10,19 @@
 import { runWithoutRequestContext } from '../run_without_request_context';
 import { errorMessage } from './constants';
 
-export type InvokeResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
+export type InvokeResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      /** Set on timeout: resolves when the abandoned invocation finally settles. */
+      readonly settled?: Promise<void>;
+    };
 
 /**
- * Runs `fn` until it settles. After `timeout` its signal is aborted and the result is a failure,
- * but the promise still waits for `fn` to settle, so a key never runs two invocations at once.
+ * Runs `fn`. After `timeout` its signal is aborted and the result is a failure carrying
+ * `settled`: the caller frees its slot but keeps the key blocked until the invocation settles,
+ * so a key never has two invocations at once and a hang costs only its own key.
  */
 export const invokeWithTimeout = async (
   fn: (signal: AbortSignal) => unknown,
@@ -22,21 +30,33 @@ export const invokeWithTimeout = async (
   stopSignal: AbortSignal
 ): Promise<InvokeResult> => {
   const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error('handler timed out'));
-  }, timeout);
   const onStop = () => controller.abort(new Error('Kibana is stopping'));
   stopSignal.addEventListener('abort', onStop, { once: true });
 
-  try {
-    await runWithoutRequestContext(() => fn(controller.signal));
-    return timedOut ? { ok: false, error: `timed out after ${timeout}ms` } : { ok: true };
-  } catch (error) {
-    return { ok: false, error: timedOut ? `timed out after ${timeout}ms` : errorMessage(error) };
-  } finally {
-    clearTimeout(timer);
-    stopSignal.removeEventListener('abort', onStop);
+  const outcome: Promise<InvokeResult> = (async () => {
+    try {
+      await runWithoutRequestContext(() => fn(controller.signal));
+      return { ok: true } as const;
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) } as const;
+    } finally {
+      stopSignal.removeEventListener('abort', onStop);
+    }
+  })();
+
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeout);
+  });
+  const first = await Promise.race([outcome, timedOut]);
+  clearTimeout(timer);
+  if (first !== 'timeout') {
+    return first;
   }
+  controller.abort(new Error('handler timed out'));
+  return {
+    ok: false,
+    error: `timed out after ${timeout}ms`,
+    settled: outcome.then(() => undefined),
+  };
 };

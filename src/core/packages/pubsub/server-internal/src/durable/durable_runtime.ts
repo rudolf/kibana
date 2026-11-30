@@ -95,7 +95,9 @@ export class DurableRuntime {
         attempts: 0,
         invocationStartedAt: undefined,
         lastProgressAt: now,
-        regressionSince: undefined,
+        aheadSince: undefined,
+        unsettled: undefined,
+        stopped: false,
       }));
   }
 
@@ -117,6 +119,9 @@ export class DurableRuntime {
     this.every(timings.heartbeatInterval, () => this.tick());
     if (this.options.backgroundTasks) {
       this.every(timings.cleanupInterval, () => this.cleanup());
+    }
+    if (this.nodeKeys().length > 0) {
+      this.every(timings.touchInterval, () => this.touch());
     }
     if (this.keys.length > 0) {
       void this.wakeLoop();
@@ -140,9 +145,8 @@ export class DurableRuntime {
     const { uuid } = await ensureIndices(client, serverless);
     const checkpoint = await readCheckpoint(client);
 
-    // Every node with a durable-topic subscription heartbeats (cursor GC reads it); background-tasks
-    // nodes also do so for cleanup ownership. Only they advertise keys.
-    if (backgroundTasks || subscriptions.length > 0) {
+    // Heartbeats exist only for cluster-scope membership and cleanup ownership.
+    if (backgroundTasks) {
       this.membership = new Membership({
         client,
         clock,
@@ -157,15 +161,15 @@ export class DurableRuntime {
     for (const s of subscriptions.filter(({ scope }) => scope === 'cluster')) {
       await createCursor(client, { key: durableKey(s.consumer, s.topic), uuid, seqNo: checkpoint });
     }
-    const nodeKeys = this.keys.filter(({ node }) => node !== undefined);
-    for (const { key, node } of nodeKeys) {
-      await createCursor(client, { key, node, uuid, seqNo: checkpoint });
+    const touchedAt = new Date(clock.wall()).toISOString();
+    for (const { key, node } of this.nodeKeys()) {
+      await createCursor(client, { key, node, uuid, seqNo: checkpoint, touchedAt });
     }
-    // After the heartbeat: a cleaner that read these cursors earlier now fails its delete.
+    // Before consuming: an existing cursor's version changes, so a racing cleanup delete fails.
     await touchCursors(
       client,
-      nodeKeys.map(({ key }) => key),
-      new Date(clock.wall()).toISOString()
+      this.nodeKeys().map(({ key }) => key),
+      touchedAt
     );
     const membership = this.membership;
     this.loop = new ConsumerLoop({
@@ -179,13 +183,25 @@ export class DurableRuntime {
     });
   }
 
+  private nodeKeys(): ConsumerKey[] {
+    return this.keys.filter(({ node }) => node !== undefined);
+  }
+
+  /** Refreshes `touched_at` on this node's node-scope cursors, independent of progress. */
+  private async touch(): Promise<void> {
+    const keys = this.nodeKeys().map(({ key }) => key);
+    const now = new Date(this.options.clock.wall()).toISOString();
+    await touchCursors(this.options.client, keys, now).catch((error) => {
+      this.options.logger.warn(`Pubsub could not touch node positions: ${errorMessage(error)}`);
+    });
+  }
+
   /**
-   * Cluster-scope keys (and cleanup) this background-tasks node offers: none hung past the grace,
-   * none at all if hung invocations of either scope hold every slot.
+   * Cleanup and the cluster-scope keys this background-tasks node offers. A key hung past the
+   * grace is withdrawn on its own so rendezvous moves it; cleanup is never withdrawn.
    */
   private advertisedKeys(): string[] {
-    const { clock, timings, maxConcurrentHandlers, backgroundTasks } = this.options;
-    if (!backgroundTasks) return [];
+    const { clock, timings } = this.options;
     const now = clock.monotonic();
     const hungAfter = timings.handlerTimeout + timings.hungGrace;
     const hung = new Set(
@@ -195,7 +211,6 @@ export class DurableRuntime {
         )
         .map((k) => k.key)
     );
-    if (hung.size >= maxConcurrentHandlers) return [];
     const offered = this.keys.filter((k) => k.advertised && !hung.has(k.key));
     return [CLEANUP_KEY, ...offered.map((k) => k.key)];
   }
@@ -261,7 +276,7 @@ export class DurableRuntime {
           { signal, requestTimeout: timings.longPollTimeout + 10_000 }
         );
         const checkpoint = response.global_checkpoints[0];
-        if (checkpoint !== known) this.loop?.requestCycle(0, checkpoint);
+        if (checkpoint !== known) this.loop?.requestCycle();
         known = checkpoint;
         errors = 0;
       } catch {

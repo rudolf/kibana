@@ -86,7 +86,7 @@ export const storeEvent = async (
   // Second attempt only if cleanup deleted the conflicting doc between `create` and `get`.
   for (let attempt = 1; ; attempt++) {
     try {
-      await client.create({ index: EVENTS_INDEX, id, document });
+      await client.create({ index: EVENTS_INDEX, id, document, require_alias: true });
       return { acceptedAt: input.acceptedAt, duplicate: false };
     } catch (error) {
       if (statusCode(error) !== 409) {

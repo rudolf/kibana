@@ -35,16 +35,9 @@ const STATE_MAPPINGS: MappingTypeMapping = {
     type: keyword,
     index_uuid: keyword,
     seq_no: { type: 'long' },
-    retry: {
-      properties: {
-        head_seq_no: { type: 'long' },
-        attempts: { type: 'integer' },
-        last_error: { type: 'text', index: false },
-      },
-    },
     /** Node-scope cursors: the owning `kibana.uuid`. */
     node: keyword,
-    /** Node-scope cursors: written at start, after the heartbeat, to fence out a racing GC. */
+    /** Node-scope cursors: wall clock of the last persist or touch; cleanup collects stale ones. */
     touched_at: { type: 'date' },
     keys: keyword,
     last_seen: { type: 'date' },
@@ -71,14 +64,23 @@ const settings = (serverless: boolean): IndicesIndexSettings =>
     ? { hidden: true }
     : { hidden: true, number_of_shards: 1, auto_expand_replicas: '0-1', refresh_interval: '1s' };
 
-const createIndex = async (
+/** Concrete index behind an alias. */
+const concreteIndex = (alias: string): string => `${alias}-1`;
+
+/** Creates the concrete index together with its alias (atomic); tolerates a concurrent creator. */
+const createWithAlias = async (
   client: ElasticsearchClient,
-  index: string,
+  alias: string,
   mappings: MappingTypeMapping,
   serverless: boolean
 ): Promise<void> => {
   try {
-    await client.indices.create({ index, mappings, settings: settings(serverless) });
+    await client.indices.create({
+      index: concreteIndex(alias),
+      aliases: { [alias]: { is_hidden: true } },
+      mappings,
+      settings: settings(serverless),
+    });
   } catch (error) {
     if (errorType(error) !== 'resource_already_exists_exception') {
       throw error;
@@ -86,11 +88,12 @@ const createIndex = async (
   }
 };
 
-/** Creates the events index (exported for the runbook-style "index replaced" test). */
-export const createEventsIndex = (
-  client: ElasticsearchClient,
-  serverless: boolean
-): Promise<void> => createIndex(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+type StorageState = 'alias' | 'missing' | 'invalid';
+
+const storageState = async (client: ElasticsearchClient, alias: string): Promise<StorageState> => {
+  if (await client.indices.existsAlias({ name: alias })) return 'alias';
+  return (await client.indices.exists({ index: alias })) ? 'invalid' : 'missing';
+};
 
 /** Reads the events index UUID and shard count; `undefined` if the index does not exist. */
 export const readLogInfo = async (client: ElasticsearchClient): Promise<LogInfo | undefined> => {
@@ -124,33 +127,29 @@ export const requireLogInfo = async (client: ElasticsearchClient): Promise<LogIn
 };
 
 /**
- * Startup steps 1–3: ensure the state index, create the events index only if no cursor exists
- * (a missing log with cursors means it was lost), and check it has one shard.
+ * Startup steps 1–3: create both indices and aliases on first use (neither exists); any other
+ * partial state is a disaster for an operator, so durable pub/sub is disabled on this node.
+ * Also checks the events index has one shard.
  */
 export const ensureIndices = async (
   client: ElasticsearchClient,
   serverless: boolean
 ): Promise<LogInfo> => {
-  await createIndex(client, STATE_INDEX, STATE_MAPPINGS, serverless);
-  // Adds fields introduced after the index was created (mappings only grow).
-  await client.indices.putMapping({ index: STATE_INDEX, properties: STATE_MAPPINGS.properties });
-
-  let info = await readLogInfo(client);
-  if (!info) {
-    const cursors = await client.count({
-      index: STATE_INDEX,
-      query: { term: { type: 'cursor' } },
-    });
-    if (cursors.count > 0) {
-      throw new Error(
-        `Index "${EVENTS_INDEX}" is missing but consumer positions exist in "${STATE_INDEX}". ` +
-          'Restore both indices or neither; durable pub/sub is disabled on this node.'
-      );
-    }
-    await createEventsIndex(client, serverless);
-    info = await requireLogInfo(client);
+  let events = await storageState(client, EVENTS_INDEX);
+  let state = await storageState(client, STATE_INDEX);
+  if (events === 'missing' && state === 'missing') {
+    await createWithAlias(client, STATE_INDEX, STATE_MAPPINGS, serverless);
+    await createWithAlias(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+    events = await storageState(client, EVENTS_INDEX);
+    state = await storageState(client, STATE_INDEX);
   }
-
+  if (events !== 'alias' || state !== 'alias') {
+    throw new Error(
+      `Pubsub storage is incomplete (events: ${events}, state: ${state}). Restore both ` +
+        `"${EVENTS_INDEX}" and "${STATE_INDEX}" or delete both; durable pub/sub is disabled on this node.`
+    );
+  }
+  const info = await requireLogInfo(client);
   if (info.shards !== 1) {
     throw new Error(`Index "${EVENTS_INDEX}" has ${info.shards} shards; exactly 1 is required.`);
   }

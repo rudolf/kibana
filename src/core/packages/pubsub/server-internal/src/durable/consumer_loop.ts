@@ -22,15 +22,7 @@ import {
 import { runWork, type ConsumerKey, type DrainContext, type WorkItem } from './drain';
 import { toStoredEvent, type EventDoc } from './event_store';
 import { requireLogInfo } from './indices';
-import {
-  advanceCursors,
-  createCursor,
-  readFence,
-  readState,
-  replaceCursorLog,
-  rewindCursor,
-  type CursorDoc,
-} from './state_store';
+import { advanceCursors, readFence, readState, type CursorDoc } from './state_store';
 
 export interface ConsumerLoopOptions {
   readonly client: ElasticsearchClient;
@@ -81,29 +73,26 @@ export class ConsumerLoop {
   private lastCycleAt = -Infinity;
   private pausedUntil = -Infinity;
   private errors = 0;
-  private hint: number | undefined;
   private readonly pendingCommits = new Set<ConsumerKey>();
   private flushing: Promise<void> | undefined;
 
   constructor(private readonly options: ConsumerLoopOptions) {
-    const { client, logger, clock, timings } = options;
+    const { logger, clock, timings } = options;
     this.ctx = {
-      client,
       logger,
       clock,
       timings,
       stopSignal: this.stopController.signal,
-      canRun: (key) => !key.requiresOwnership || options.owns(key.key),
+      canRun: (key) => !key.stopped && (!key.requiresOwnership || options.owns(key.key)),
       requeue: (item) => this.ready.push(item),
       commit: (key) => this.commit(key),
       requestCycle: (delay) => this.requestCycle(delay),
     };
   }
 
-  /** Schedules a cycle after `delay`, no sooner than the minimum interval. `checkpoint` from a wake. */
-  public requestCycle(delay = 0, checkpoint?: number): void {
+  /** Schedules a cycle after `delay`, no sooner than the minimum interval. */
+  public requestCycle(delay = 0): void {
     if (this.stopController.signal.aborted) return;
-    if (checkpoint !== undefined) this.hint = Math.max(this.hint ?? -1, checkpoint);
     if (this.running) {
       this.pending = true;
       if (delay === 0) return;
@@ -177,9 +166,7 @@ export class ConsumerLoop {
     const now = this.options.clock.monotonic();
     const { lazyPersistInterval } = this.options.timings;
     await this.persistKeys(
-      this.options.keys.filter(
-        (k) => force || (!k.busy && now - k.persistedAt >= lazyPersistInterval)
-      )
+      this.options.keys.filter((k) => force || now - k.persistedAt >= lazyPersistInterval)
     );
   }
 
@@ -215,7 +202,13 @@ export class ConsumerLoop {
     const due = keys.filter(
       (k) => k.uuid !== undefined && k.position > k.persisted && this.ctx.canRun(k)
     );
-    const positions = due.map((k) => ({ key: k.key, uuid: k.uuid as string, seqNo: k.position }));
+    const touchedAt = new Date(this.options.clock.wall()).toISOString();
+    const positions = due.map((k) => ({
+      key: k.key,
+      uuid: k.uuid as string,
+      seqNo: k.position,
+      touchedAt: k.node ? touchedAt : undefined,
+    }));
     const failed = new Set(await advanceCursors(this.options.client, positions));
     due.forEach((k, i) => {
       if (!failed.has(k.key)) {
@@ -227,6 +220,8 @@ export class ConsumerLoop {
 
   private async cycle(): Promise<void> {
     const { client, clock, keys } = this.options;
+    // Flushed every cycle, whether or not any key can read now.
+    await this.persist();
     const now = clock.monotonic();
     for (const key of keys) {
       // Drop the in-memory position of a key this node no longer runs.
@@ -235,8 +230,8 @@ export class ConsumerLoop {
     const candidates = keys.filter((k) => !k.busy && k.backoffUntil <= now && this.ctx.canRun(k));
     if (candidates.length === 0) return;
 
-    const checkpoint = this.hint ?? (await readCheckpoint(client));
-    this.hint = undefined;
+    // Always a fresh checkpoint: the long-poll is only a wake signal.
+    const checkpoint = await readCheckpoint(client);
     const { uuid } = await requireLogInfo(client);
     const { cursors, fence } = await readState(
       client,
@@ -252,7 +247,6 @@ export class ConsumerLoop {
       group.keys.push(key);
       groups.set(from, group);
     }
-    await this.persist();
     this.pump();
     if (groups.size > 0) {
       await this.search([...groups.values()], uuid, checkpoint);
@@ -330,7 +324,7 @@ export class ConsumerLoop {
     }
   }
 
-  /** §5.3: returns the position to read from, or `undefined` when history is lost or regressed. */
+  /** §5.3/§13: returns the position to read from, or `undefined` (history lost, waiting or stopped). */
   private validate(
     key: ConsumerKey,
     cursor: CursorDoc | undefined,
@@ -340,16 +334,13 @@ export class ConsumerLoop {
   ): number | undefined {
     const { client, clock, timings } = this.options;
     if (!cursor) {
-      return this.lost(key, { reason: 'state_lost' }, async () => {
-        await createCursor(client, { key: key.key, node: key.node, uuid, seqNo: checkpoint });
-        key.uuid = undefined;
-      });
+      return this.stopKey(key, 'its position is missing from the state index');
     }
     if (cursor.index_uuid !== uuid) {
-      return this.lost(key, { reason: 'log_replaced', fromSeqNo: cursor.seq_no }, async () => {
-        await replaceCursorLog(client, key.key, cursor.index_uuid, uuid);
-        key.uuid = undefined;
-      });
+      return this.stopKey(
+        key,
+        `its position belongs to events index ${cursor.index_uuid}, not the current ${uuid}`
+      );
     }
 
     // Trust an in-memory scan only within this log and below the checkpoint.
@@ -373,21 +364,26 @@ export class ConsumerLoop {
       });
     }
     if (position <= checkpoint) {
-      key.regressionSince = undefined;
+      key.aheadSince = undefined;
       return position;
     }
-    key.regressionSince ??= clock.monotonic();
-    if (clock.monotonic() - key.regressionSince < timings.regressionGrace) return undefined;
-    const lost: PubSubHistoryLost = {
-      reason: 'checkpoint_regression',
-      fromSeqNo: checkpoint + 1,
-      toSeqNo: position,
-    };
-    return this.lost(key, lost, async () => {
-      await rewindCursor(client, { key: key.key, uuid, seqNo: checkpoint }, cursor.seq_no);
-      key.uuid = undefined;
-      key.regressionSince = undefined;
-    });
+    // A primary failover can briefly report a lower checkpoint; longer means lost writes.
+    key.aheadSince ??= clock.monotonic();
+    if (clock.monotonic() - key.aheadSince < timings.failoverGrace) return undefined;
+    return this.stopKey(
+      key,
+      `its position ${position} is above the events checkpoint ${checkpoint}`
+    );
+  }
+
+  /** Stops a consumer on this node after storage loss; an operator restores the indices. */
+  private stopKey(key: ConsumerKey, reason: string): undefined {
+    key.stopped = true;
+    this.options.logger.error(
+      `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" stopped: ${reason}. ` +
+        'The pubsub indices were lost or replaced; restore both or delete both and restart Kibana.'
+    );
+    return undefined;
   }
 
   private lost(key: ConsumerKey, lost: PubSubHistoryLost, recover: () => Promise<void>): undefined {

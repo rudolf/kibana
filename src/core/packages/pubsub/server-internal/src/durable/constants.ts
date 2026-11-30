@@ -7,6 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+/** Aliases; every write uses `require_alias` so nothing is auto-created. */
 export const EVENTS_INDEX = '.kibana-pubsub-events';
 export const STATE_INDEX = '.kibana-pubsub-state';
 
@@ -30,7 +31,10 @@ export interface DurableTimings {
   readonly retryCap: number;
   readonly backpressureBase: number;
   readonly backpressureCap: number;
-  readonly regressionGrace: number;
+  /** `C > G` longer than this (a primary failover can cause it briefly) stops the consumer. */
+  readonly failoverGrace: number;
+  /** Node-scope cursors are touched at least this often, so cleanup can tell abandoned ones. */
+  readonly touchInterval: number;
   readonly noProgressWarning: number;
   readonly cleanupInterval: number;
   readonly cleanupBudget: number;
@@ -52,7 +56,8 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   retryCap: 5 * 60_000,
   backpressureBase: 1_000,
   backpressureCap: 60_000,
-  regressionGrace: 5 * 60_000,
+  failoverGrace: 60_000,
+  touchInterval: 3600_000,
   noProgressWarning: 30 * 60_000,
   cleanupInterval: 60_000,
   cleanupBudget: 20_000,
