@@ -117,4 +117,49 @@ describe('durable pubsub request cost', () => {
     expect(idle['fleet.msearch'] ?? 0).toBe(0);
     expect(idle.bulk ?? 0).toBe(0);
   });
+
+  it('measures node-scope cost with 20 nodes x 5 node-scope consumers', async () => {
+    const log: Delivery[] = [];
+    // Production lazy-persist interval: node-scope positions are written only on it or on shutdown.
+    const timings = { lazyPersistInterval: 60_000, cleanupInterval: 600_000 };
+    const fleet = Array.from({ length: 20 }, (_, n) =>
+      createNode({
+        name: `node${n}`,
+        client,
+        backgroundTasks: n < 2,
+        timings,
+        subscriptions: Array.from({ length: 5 }, (__, c) =>
+          recordingSubscription(`node${n}`, `cost.n${c}`, log, { scope: 'node', topic: TOPICS[0] })
+        ),
+      })
+    );
+    nodes.push(...fleet);
+    for (const n of fleet) expect(await n.runtime.start()).toBe(true);
+    await sleep(4_000);
+
+    fleet.forEach((n) => n.calls.clear());
+    const started = Date.now();
+    for (const id of ['a', 'b', 'c', 'd', 'e']) {
+      await publish(fleet[0], id, {}, { topic: TOPICS[0] });
+      await sleep(1_000);
+    }
+    await waitFor(() => log.length >= 20 * 5 * 5);
+    const seconds = (Date.now() - started) / 1000;
+    const sum = (api: string) => fleet.reduce((n, node) => n + (node.calls.get(api) ?? 0), 0);
+    const writes = sum('bulk') + sum('update');
+    const all = fleet.reduce((n, node) => n + total(Object.fromEntries(node.calls.entries())), 0);
+    results.push(
+      `20 nodes x 5 node-scope consumers, 5 events over ${seconds.toFixed(1)}s: ` +
+        `${all} requests (${(all / 20 / seconds).toFixed(1)}/node/s), cursor writes ${writes}, ` +
+        `heartbeats ${sum('index')}, msearch ${sum('fleet.msearch')}, mget ${sum('mget')}`
+    );
+    expect(writes).toBe(0);
+
+    // Shutdown stores every node's position once.
+    fleet.forEach((n) => n.calls.clear());
+    await Promise.all(fleet.map((n) => n.runtime.stop()));
+    nodes = nodes.filter((n) => !fleet.includes(n));
+    results.push(`20 nodes x 5 node-scope consumers, shutdown: cursor writes ${sum('bulk')}`);
+    expect(sum('bulk')).toBe(20);
+  });
 });
