@@ -159,7 +159,7 @@ describe('durable pubsub ownership and failover', () => {
 
   it('only duplicates, never skips, while views disagree', async () => {
     const names = consumers(8);
-    // A key `a` owns in its view; `b`, whose view never loads, also claims it.
+    // A key `a` owns in its view; `b`, whose frozen view lacks `a`, also claims it.
     const shared = names.find((n) => ownerOf(n, ['a', 'b']) === 'a') as string;
     // Both nodes must be inside the handler for the first event before either finishes it, so the
     // disagreement yields a duplicate whatever the commit timing.
@@ -183,10 +183,14 @@ describe('durable pubsub ownership and failover', () => {
           })
         ),
       });
-    const a = make('a');
+    // b loads a view before a exists, then its view freezes (reads fail, nobody ages):
+    // b keeps claiming every key while a, which sees b, owns its rendezvous share.
     const b = make('b');
-    b.faults.fail = (api) => api === 'search'; // b never loads a view: it claims every key
-    await startAll(a, b);
+    await startAll(b);
+    await sleep(2 * FAST_TIMINGS.heartbeatInterval);
+    b.faults.fail = (api) => api === 'search';
+    const a = make('a');
+    await startAll(a);
     await sleep(4_000);
     for (const id of range(20)) await publish(a, id);
     await waitFor(() => names.every((n) => new Set(idsOf(log, n)).size === 20));
