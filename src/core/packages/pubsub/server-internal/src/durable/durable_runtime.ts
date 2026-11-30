@@ -7,10 +7,9 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { randomUUID } from 'crypto';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
-import type { PubSubHistoryLostHandler } from '@kbn/core-pubsub-server';
+import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
 import {
   backoffDelay,
   CLEANUP_KEY,
@@ -20,18 +19,18 @@ import {
   type Clock,
   type DurableTimings,
 } from './constants';
-import { runCleanup } from './cleanup';
+import { collectAbandonedCursors, runCleanup } from './cleanup';
 import { ConsumerLoop, readCheckpoint } from './consumer_loop';
 import type { ConsumerKey, DeliveryHandler } from './drain';
 import { storeEvent, type PublishInput } from './event_store';
 import { ensureIndices } from './indices';
 import { Membership } from './membership';
-import { createCursor } from './state_store';
+import { createCursor, touchCursors } from './state_store';
 
 export interface DurableSubscription {
   readonly topic: string;
   readonly consumer: string;
-  readonly delivery: 'durable' | 'broadcast';
+  readonly scope: PubSubScope;
   readonly handler: DeliveryHandler;
   readonly onHistoryLost?: PubSubHistoryLostHandler;
 }
@@ -45,18 +44,17 @@ export interface DurableRuntimeOptions {
   readonly maxConcurrentHandlers: number;
   readonly kibanaVersion: string;
   readonly serverless: boolean;
-  /** Only background-tasks nodes run durable consumers and cleanup. */
+  /** Only background-tasks nodes run cluster-scope consumers and cleanup. */
   readonly backgroundTasks: boolean;
   readonly subscriptions: readonly DurableSubscription[];
-  /** Random per process by default; never `serverUuid`, which cloned data dirs duplicate. */
-  readonly instanceId?: string;
+  /** `kibana.uuid`: membership identity and node-scope cursor suffix. Duplicates are not handled. */
+  readonly kibanaUuid: string;
 }
 
 const START_ATTEMPTS = 5;
 
 /** The durable pub/sub runtime of one Kibana node. */
 export class DurableRuntime {
-  public readonly instanceId: string;
   private readonly keys: ConsumerKey[];
   private readonly stopController = new AbortController();
   private readonly timers = new Set<NodeJS.Timeout>();
@@ -64,13 +62,26 @@ export class DurableRuntime {
   private loop: ConsumerLoop | undefined;
 
   constructor(private readonly options: DurableRuntimeOptions) {
-    this.instanceId = options.instanceId ?? randomUUID();
+    const { kibanaUuid, backgroundTasks } = options;
     const now = options.clock.monotonic();
     this.keys = options.subscriptions
-      .filter((s) => s.delivery === 'broadcast' || options.backgroundTasks)
+      .filter((s) => s.scope === 'node' || backgroundTasks)
       .map((s) => ({
-        key: durableKey(s.consumer, s.topic),
-        kind: s.delivery,
+        ...(s.scope === 'node'
+          ? {
+              key: `${durableKey(s.consumer, s.topic)}:${kibanaUuid}`,
+              node: kibanaUuid,
+              requiresOwnership: false,
+              advertised: false,
+              commitAfterDrain: false,
+            }
+          : {
+              key: durableKey(s.consumer, s.topic),
+              requiresOwnership: true,
+              advertised: true,
+              commitAfterDrain: true,
+            }),
+        scope: s.scope,
         topic: s.topic,
         consumer: s.consumer,
         handler: s.handler,
@@ -128,27 +139,34 @@ export class DurableRuntime {
     const { client, subscriptions, serverless, backgroundTasks, clock, timings } = this.options;
     const { uuid } = await ensureIndices(client, serverless);
     const checkpoint = await readCheckpoint(client);
-    for (const s of subscriptions.filter(({ delivery }) => delivery === 'durable')) {
-      await createCursor(client, { key: durableKey(s.consumer, s.topic), uuid, seqNo: checkpoint });
-    }
-    this.keys
-      .filter(({ kind }) => kind === 'broadcast')
-      .forEach((key) => {
-        key.uuid = uuid;
-        key.position = checkpoint;
-      });
 
-    if (backgroundTasks) {
+    // Every node with a durable-topic subscription heartbeats (cursor GC reads it); background-tasks
+    // nodes also do so for cleanup ownership. Only they advertise keys.
+    if (backgroundTasks || subscriptions.length > 0) {
       this.membership = new Membership({
         client,
         clock,
         timings,
-        instanceId: this.instanceId,
+        kibanaUuid: this.options.kibanaUuid,
         kibanaVersion: this.options.kibanaVersion,
         advertisedKeys: () => this.advertisedKeys(),
       });
       await this.membership.heartbeat();
     }
+    // Cluster-scope cursors on every node (UI nodes publish too); node-scope ones for this node.
+    for (const s of subscriptions.filter(({ scope }) => scope === 'cluster')) {
+      await createCursor(client, { key: durableKey(s.consumer, s.topic), uuid, seqNo: checkpoint });
+    }
+    const nodeKeys = this.keys.filter(({ node }) => node !== undefined);
+    for (const { key, node } of nodeKeys) {
+      await createCursor(client, { key, node, uuid, seqNo: checkpoint });
+    }
+    // After the heartbeat: a cleaner that read these cursors earlier now fails its delete.
+    await touchCursors(
+      client,
+      nodeKeys.map(({ key }) => key),
+      new Date(clock.wall()).toISOString()
+    );
     const membership = this.membership;
     this.loop = new ConsumerLoop({
       client,
@@ -161,21 +179,25 @@ export class DurableRuntime {
     });
   }
 
-  /** Keys this node offers to run: none hung past the grace, none at all if every slot is hung. */
+  /**
+   * Cluster-scope keys (and cleanup) this background-tasks node offers: none hung past the grace,
+   * none at all if hung invocations of either scope hold every slot.
+   */
   private advertisedKeys(): string[] {
-    const { clock, timings, maxConcurrentHandlers } = this.options;
+    const { clock, timings, maxConcurrentHandlers, backgroundTasks } = this.options;
+    if (!backgroundTasks) return [];
     const now = clock.monotonic();
     const hungAfter = timings.handlerTimeout + timings.hungGrace;
-    const durable = this.keys.filter(({ kind }) => kind === 'durable');
     const hung = new Set(
-      durable
+      this.keys
         .filter(
           (k) => k.invocationStartedAt !== undefined && now - k.invocationStartedAt > hungAfter
         )
         .map((k) => k.key)
     );
     if (hung.size >= maxConcurrentHandlers) return [];
-    return [CLEANUP_KEY, ...durable.filter((k) => !hung.has(k.key)).map((k) => k.key)];
+    const offered = this.keys.filter((k) => k.advertised && !hung.has(k.key));
+    return [CLEANUP_KEY, ...offered.map((k) => k.key)];
   }
 
   /** Heartbeat, view refresh, no-progress warnings, and a cycle (also the fallback wake). */
@@ -194,7 +216,7 @@ export class DurableRuntime {
       const stuck = key.attempts > 0 || key.invocationStartedAt !== undefined;
       if (stuck && now - key.lastProgressAt > timings.noProgressWarning) {
         logger.warn(
-          `Pubsub consumer "${key.consumer}" on topic "${key.topic}" is not progressing.`
+          `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" is not progressing.`
         );
         key.lastProgressAt = now; // warn again after another interval
       }
@@ -214,6 +236,8 @@ export class DurableRuntime {
         budget: timings.cleanupBudget,
       });
       if (deleted > 0) logger.debug(`Pubsub cleanup deleted ${deleted} expired events.`);
+      const cursors = await collectAbandonedCursors({ client, logger, clock, retention });
+      if (cursors > 0) logger.debug(`Pubsub cleanup deleted ${cursors} abandoned node cursors.`);
     } catch (error) {
       logger.warn(`Pubsub cleanup failed: ${errorMessage(error)}`);
     }

@@ -39,7 +39,7 @@ export interface ConsumerLoopOptions {
   readonly timings: DurableTimings;
   readonly maxConcurrentHandlers: number;
   readonly keys: readonly ConsumerKey[];
-  /** Whether this node currently owns a durable key. Broadcast keys always run. */
+  /** Whether this node currently owns a cluster-scope key. Node-scope keys always run. */
   readonly owns: (key: string) => boolean;
 }
 
@@ -93,7 +93,7 @@ export class ConsumerLoop {
       clock,
       timings,
       stopSignal: this.stopController.signal,
-      canRun: (key) => key.kind === 'broadcast' || options.owns(key.key),
+      canRun: (key) => !key.requiresOwnership || options.owns(key.key),
       requeue: (item) => this.ready.push(item),
       commit: (key) => this.commit(key),
       requestCycle: (delay) => this.requestCycle(delay),
@@ -183,8 +183,12 @@ export class ConsumerLoop {
     );
   }
 
-  /** Commits after a drain; drains finishing together share one bulk request. */
+  /**
+   * Commits after a drain; drains finishing together share one bulk request. Keys without
+   * `commitAfterDrain` (node scope) are stored by the lazy path only.
+   */
   private async commit(key: ConsumerKey): Promise<void> {
+    if (!key.commitAfterDrain) return;
     this.pendingCommits.add(key);
     while (this.pendingCommits.has(key)) {
       this.flushing ??= this.flushCommits().finally(() => {
@@ -205,10 +209,11 @@ export class ConsumerLoop {
     }
   }
 
+  /** Writes positions only for keys this node runs now, so a stale advance cannot undo a rewind. */
   private async persistKeys(keys: readonly ConsumerKey[]): Promise<void> {
     const now = this.options.clock.monotonic();
     const due = keys.filter(
-      (k) => k.kind === 'durable' && k.uuid !== undefined && k.position > k.persisted
+      (k) => k.uuid !== undefined && k.position > k.persisted && this.ctx.canRun(k)
     );
     const positions = due.map((k) => ({ key: k.key, uuid: k.uuid as string, seqNo: k.position }));
     const failed = new Set(await advanceCursors(this.options.client, positions));
@@ -223,21 +228,25 @@ export class ConsumerLoop {
   private async cycle(): Promise<void> {
     const { client, clock, keys } = this.options;
     const now = clock.monotonic();
+    for (const key of keys) {
+      // Drop the in-memory position of a key this node no longer runs.
+      if (!key.busy && !this.ctx.canRun(key)) key.uuid = undefined;
+    }
     const candidates = keys.filter((k) => !k.busy && k.backoffUntil <= now && this.ctx.canRun(k));
     if (candidates.length === 0) return;
 
     const checkpoint = this.hint ?? (await readCheckpoint(client));
     this.hint = undefined;
     const { uuid } = await requireLogInfo(client);
-    const durable = candidates.filter((k) => k.kind === 'durable').map((k) => k.key);
-    const { cursors, fence } = await readState(client, durable, uuid);
+    const { cursors, fence } = await readState(
+      client,
+      candidates.map((k) => k.key),
+      uuid
+    );
 
     const groups = new Map<number, Group>();
     for (const key of candidates) {
-      const from =
-        key.kind === 'durable'
-          ? this.validateDurable(key, cursors.get(key.key), uuid, fence, checkpoint)
-          : this.validateBroadcast(key, uuid, fence, checkpoint);
+      const from = this.validate(key, cursors.get(key.key), uuid, fence, checkpoint);
       if (from === undefined || from >= checkpoint) continue;
       const group = groups.get(from) ?? { from, keys: [] };
       group.keys.push(key);
@@ -322,7 +331,7 @@ export class ConsumerLoop {
   }
 
   /** §5.3: returns the position to read from, or `undefined` when history is lost or regressed. */
-  private validateDurable(
+  private validate(
     key: ConsumerKey,
     cursor: CursorDoc | undefined,
     uuid: string,
@@ -332,7 +341,7 @@ export class ConsumerLoop {
     const { client, clock, timings } = this.options;
     if (!cursor) {
       return this.lost(key, { reason: 'state_lost' }, async () => {
-        await createCursor(client, { key: key.key, uuid, seqNo: checkpoint });
+        await createCursor(client, { key: key.key, node: key.node, uuid, seqNo: checkpoint });
         key.uuid = undefined;
       });
     }
@@ -379,21 +388,6 @@ export class ConsumerLoop {
       key.uuid = undefined;
       key.regressionSince = undefined;
     });
-  }
-
-  private validateBroadcast(
-    key: ConsumerKey,
-    uuid: string,
-    fence: number,
-    checkpoint: number
-  ): number | undefined {
-    if (key.uuid === uuid && key.position >= fence) return key.position;
-    this.options.logger.warn(
-      `Pubsub broadcast consumer "${key.consumer}" on topic "${key.topic}" missed events; continuing from the newest.`
-    );
-    key.uuid = uuid;
-    key.position = checkpoint;
-    return undefined;
   }
 
   private lost(key: ConsumerKey, lost: PubSubHistoryLost, recover: () => Promise<void>): undefined {

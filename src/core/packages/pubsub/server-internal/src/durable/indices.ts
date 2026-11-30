@@ -42,6 +42,10 @@ const STATE_MAPPINGS: MappingTypeMapping = {
         last_error: { type: 'text', index: false },
       },
     },
+    /** Node-scope cursors: the owning `kibana.uuid`. */
+    node: keyword,
+    /** Node-scope cursors: written at start, after the heartbeat, to fence out a racing GC. */
+    touched_at: { type: 'date' },
     keys: keyword,
     last_seen: { type: 'date' },
     kibana_version: keyword,
@@ -128,6 +132,8 @@ export const ensureIndices = async (
   serverless: boolean
 ): Promise<LogInfo> => {
   await createIndex(client, STATE_INDEX, STATE_MAPPINGS, serverless);
+  // Adds fields introduced after the index was created (mappings only grow).
+  await client.indices.putMapping({ index: STATE_INDEX, properties: STATE_MAPPINGS.properties });
 
   let info = await readLogInfo(client);
   if (!info) {

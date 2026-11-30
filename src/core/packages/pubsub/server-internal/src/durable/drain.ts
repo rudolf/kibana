@@ -14,6 +14,7 @@ import type {
   PubSubHandlerContext,
   PubSubHistoryLost,
   PubSubHistoryLostHandler,
+  PubSubScope,
 } from '@kbn/core-pubsub-server';
 import { backoffDelay, errorMessage, type Clock, type DurableTimings } from './constants';
 import type { StoredEvent } from './event_store';
@@ -25,11 +26,19 @@ export type DeliveryHandler = (
   context: PubSubHandlerContext
 ) => unknown;
 
-/** In-memory state of one durable or broadcast subscription on this node. */
+/** In-memory state of one durable-topic subscription on this node. */
 export interface ConsumerKey {
-  /** Durable key `<consumer>:<topic>`; also the cursor id suffix. */
+  /** `<consumer>:<topic>` (cluster scope) or `<consumer>:<topic>:<kibana.uuid>` (node scope); the cursor id suffix. */
   readonly key: string;
-  readonly kind: 'durable' | 'broadcast';
+  readonly scope: PubSubScope;
+  /** Node scope: this node's `kibana.uuid`, stored on the cursor for GC. */
+  readonly node?: string;
+  /** Runs only while this node is the rendezvous owner (cluster scope). */
+  readonly requiresOwnership: boolean;
+  /** Offered for assignment in the heartbeat (cluster scope on background-tasks nodes). */
+  readonly advertised: boolean;
+  /** Commit after every drain; otherwise positions are stored lazily only (node scope). */
+  readonly commitAfterDrain: boolean;
   readonly topic: string;
   readonly consumer: string;
   readonly handler: DeliveryHandler;
@@ -98,7 +107,7 @@ const fail = (ctx: DrainContext, key: ConsumerKey, what: string, error: string):
   const delay = backoffDelay(ctx.clock, key.attempts, ctx.timings.retryBase, ctx.timings.retryCap);
   key.backoffUntil = ctx.clock.monotonic() + delay;
   ctx.logger.warn(
-    `Pubsub consumer "${key.consumer}" on topic "${key.topic}" failed ${what} (attempt ${key.attempts}), retrying in ${delay}ms: ${error}`
+    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" failed ${what} (attempt ${key.attempts}), retrying in ${delay}ms: ${error}`
   );
   ctx.requestCycle(delay);
 };
@@ -120,7 +129,7 @@ const drainEvents = async (
       return true;
     }
     const stored = events[index];
-    const attempt = key.kind === 'durable' ? key.attempts + 1 : 1;
+    const attempt = key.attempts + 1;
     key.invocationStartedAt = ctx.clock.monotonic();
     const result = await invokeWithTimeout(
       (signal) => key.handler(toEvent(stored), { signal, attempt }),
@@ -129,7 +138,7 @@ const drainEvents = async (
     );
     key.invocationStartedAt = undefined;
 
-    if (!result.ok && key.kind === 'durable') {
+    if (!result.ok) {
       fail(ctx, key, `handling event "${stored.id}"`, result.error);
       void recordRetry(
         ctx.client,
@@ -139,11 +148,6 @@ const drainEvents = async (
         result.error
       ).catch(() => {});
       break;
-    }
-    if (!result.ok) {
-      ctx.logger.error(
-        `Pubsub consumer "${key.consumer}" failed handling topic "${key.topic}" event "${stored.id}": ${result.error}`
-      );
     }
     key.attempts = 0;
     key.position = Math.max(key.position, stored.seqNo);
@@ -188,7 +192,7 @@ const recoverHistory = async (
   }
   key.attempts = 0;
   ctx.logger.error(
-    `Pubsub consumer "${key.consumer}" on topic "${key.topic}" lost events (reason: ${
+    `Pubsub consumer "${key.consumer}" (scope: ${key.scope}) on topic "${key.topic}" lost events (reason: ${
       lost.reason
     }, from: ${lost.fromSeqNo ?? 'n/a'}, to: ${lost.toSeqNo ?? 'n/a'}) and continues after them.`
   );

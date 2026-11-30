@@ -13,13 +13,13 @@ import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import {
   assertTopicName,
   PUBSUB_MAX_ID_LENGTH,
-  type PubSubDelivery,
   type PubSubEvent,
   type PubSubHandlerContext,
   type PubSubHistoryLostHandler,
   type PubSubTopicOptions,
   type PubSubEventInit,
   type PubSubPublishResult,
+  type PubSubScope,
   type PubSubSubscription,
   type Topic,
 } from '@kbn/core-pubsub-server';
@@ -38,8 +38,10 @@ type SubscriptionHandler = (
   context: PubSubHandlerContext
 ) => void | Promise<void>;
 
-/** Dependencies of `start`; durable delivery needs Elasticsearch and the node roles. */
+/** Dependencies of `start`; durable topics need Elasticsearch, the node roles and identity. */
 export interface PubSubStartDeps {
+  /** `kibana.uuid`: the node identity for membership and node-scope positions. */
+  readonly kibanaUuid: string;
   readonly client: ElasticsearchClient;
   readonly serverless: boolean;
   readonly backgroundTasks: boolean;
@@ -59,7 +61,7 @@ interface Subscription {
   /** Full consumer name, `${pluginId}.${consumer}`. */
   readonly consumer: string;
   readonly handler: SubscriptionHandler;
-  readonly delivery: PubSubDelivery;
+  readonly scope?: PubSubScope;
   readonly onHistoryLost?: PubSubHistoryLostHandler;
   readonly queue: AcceptedEvent[];
   running: boolean;
@@ -125,12 +127,8 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       });
 
     this.subscriptions
-      .filter(({ delivery, topic }) => delivery !== 'in-process' && !this.durableTopics.has(topic))
-      .forEach(({ consumer, topic, delivery }) => {
-        throw new Error(
-          `Pubsub consumer "${consumer}" uses "${delivery}" delivery, but topic "${topic}" is not durable.`
-        );
-      });
+      .filter(({ topic }) => this.topics.has(topic))
+      .forEach(({ consumer, topic, scope, onHistoryLost }) => this.assertScope(consumer, topic, scope, onHistoryLost));
 
     this.phase = 'started';
     this.durable = this.startDurable(deps).catch((error) => {
@@ -152,6 +150,30 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     await runtime?.stop();
   }
 
+  /** `scope` is required on durable topics; `scope` and `onHistoryLost` are rejected elsewhere. */
+  private assertScope(
+    consumer: string,
+    topic: string,
+    scope: PubSubScope | undefined,
+    onHistoryLost: PubSubHistoryLostHandler | undefined
+  ): void {
+    if (this.durableTopics.has(topic)) {
+      if (scope !== 'cluster' && scope !== 'node') {
+        throw new Error(
+          `Pubsub consumer "${consumer}" on durable topic "${topic}" must set scope to "cluster" or "node".`
+        );
+      }
+      return;
+    }
+    if (scope !== undefined || onHistoryLost !== undefined) {
+      throw new Error(
+        `Pubsub consumer "${consumer}" sets ${
+          scope !== undefined ? 'scope' : 'onHistoryLost'
+        }, but topic "${topic}" is not durable.`
+      );
+    }
+  }
+
   private async startDurable(
     deps: PubSubStartDeps | undefined
   ): Promise<DurableRuntime | undefined> {
@@ -163,15 +185,15 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       client: deps.client,
       serverless: deps.serverless,
       backgroundTasks: deps.backgroundTasks,
+      kibanaUuid: deps.kibanaUuid,
       logger: this.logger.get('durable'),
       clock: systemClock,
       timings: DEFAULT_TIMINGS,
       retention: config.durable.retention.asMilliseconds(),
       maxConcurrentHandlers: config.durable.maxConcurrentHandlers,
       kibanaVersion: this.coreContext.env.packageInfo.version,
-      subscriptions: this.subscriptions.flatMap(
-        ({ delivery, topic, consumer, handler, onHistoryLost }) =>
-          delivery === 'in-process' ? [] : [{ delivery, topic, consumer, handler, onHistoryLost }]
+      subscriptions: this.subscriptions.flatMap(({ scope, topic, consumer, handler, onHistoryLost }) =>
+        scope && this.durableTopics.has(topic) ? [{ scope, topic, consumer, handler, onHistoryLost }] : []
       ),
     });
     return (await runtime.start()) ? runtime : undefined;
@@ -223,7 +245,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     return { id: event.id, acceptedAt: event.acceptedAt };
   }
 
-  /** Stores the event, then hands it to this node's in-process consumers. */
+  /** Stores the event; every subscriber, local ones included, receives it through the loop. */
   private async publishDurable(
     publisher: string,
     topic: string,
@@ -243,7 +265,6 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       serializedData,
       acceptedAt: new Date().toISOString(),
     });
-    this.enqueue({ id, topic, publisher, acceptedAt: stored.acceptedAt, serializedData });
     return { id, acceptedAt: stored.acceptedAt };
   }
 
@@ -273,7 +294,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
   private subscribe<TData>(
     pluginId: string,
     topic: Topic<TData>,
-    { consumer, handler, delivery = 'in-process', onHistoryLost }: PubSubSubscription<TData>
+    { consumer, handler, scope, onHistoryLost }: PubSubSubscription<TData>
   ): void {
     if (this.phase !== 'setup') {
       throw new Error(
@@ -285,11 +306,6 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
     assertTopicName(topic.name);
 
     const scopedConsumer = scopeConsumerName(pluginId, consumer);
-    if (onHistoryLost && delivery !== 'durable') {
-      throw new Error(
-        `Consumer "${scopedConsumer}" sets onHistoryLost, which needs durable delivery.`
-      );
-    }
     const alreadySubscribed = this.subscriptions.some(
       (subscription) =>
         subscription.topic === topic.name && subscription.consumer === scopedConsumer
@@ -304,7 +320,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
       topic: topic.name,
       consumer: scopedConsumer,
       handler: (event, context) => handler(event as PubSubEvent<TData>, context),
-      delivery,
+      scope,
       onHistoryLost,
       queue: [],
       running: false,
@@ -314,7 +330,7 @@ export class PubSubService implements CoreService<InternalPubSubSetup, InternalP
 
   private enqueue(event: AcceptedEvent): void {
     this.subscriptions
-      .filter(({ topic, delivery }) => topic === event.topic && delivery === 'in-process')
+      .filter(({ topic }) => topic === event.topic)
       .forEach((subscription) => {
         if (subscription.queue.length >= PUBSUB_MAX_PENDING_EVENTS) {
           this.noteQueueFull(subscription, event.topic);

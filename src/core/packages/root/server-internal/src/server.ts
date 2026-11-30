@@ -670,6 +670,7 @@ export class Server {
       client: elasticsearchStart.client.asInternalUser,
       serverless: elasticsearchStart.getCapabilities().serverless,
       backgroundTasks: this.nodeRoles?.backgroundTasks ?? false,
+      kibanaUuid: this.environment.setup().instanceUuid,
     });
 
     const pricingStart = this.pricing.start();

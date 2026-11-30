@@ -64,6 +64,8 @@ export const nodeId = (instanceId: string): string => `node:${instanceId}`;
 
 export interface CursorDoc {
   readonly type: 'cursor';
+  /** Node scope only: the owning `kibana.uuid`. */
+  readonly node?: string;
   readonly index_uuid: string;
   readonly seq_no: number;
   readonly retry?: { head_seq_no: number; attempts: number; last_error: string } | null;
@@ -77,6 +79,8 @@ export interface FenceDoc {
 /** Position of a cursor in one log. */
 export interface CursorPosition {
   readonly key: string;
+  /** Node scope only: the owning `kibana.uuid`. */
+  readonly node?: string;
   readonly uuid: string;
   readonly seqNo: number;
 }
@@ -84,9 +88,9 @@ export interface CursorPosition {
 /** Creates a cursor if absent. Resolves `false` if it already existed. */
 export const createCursor = async (
   client: ElasticsearchClient,
-  { key, uuid, seqNo }: CursorPosition
+  { key, uuid, seqNo, node }: CursorPosition
 ): Promise<boolean> => {
-  const document: CursorDoc = { type: 'cursor', index_uuid: uuid, seq_no: seqNo };
+  const document: CursorDoc = { type: 'cursor', index_uuid: uuid, seq_no: seqNo, ...(node ? { node } : {}) };
   try {
     await client.create({ index: STATE_INDEX, id: cursorId(key), document });
     return true;
@@ -96,6 +100,24 @@ export const createCursor = async (
     }
     throw error;
   }
+};
+
+/**
+ * Writes `touched_at` on existing cursors so their `_seq_no` changes: a cleaner that read them
+ * before this node's fresh heartbeat then fails its conditional delete (§6 step 6).
+ */
+export const touchCursors = async (
+  client: ElasticsearchClient,
+  keys: readonly string[],
+  now: string
+): Promise<void> => {
+  if (keys.length === 0) return;
+  await client.bulk({
+    operations: keys.flatMap((key) => [
+      { update: { _index: STATE_INDEX, _id: cursorId(key), retry_on_conflict: RETRY_ON_CONFLICT } },
+      { doc: { touched_at: now } },
+    ]),
+  });
 };
 
 /** Realtime read of cursors and one fence. Missing docs are absent from the maps. */

@@ -9,10 +9,10 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
-import { CLEANUP_PAGE_SIZE, EVENTS_INDEX, type Clock } from './constants';
+import { CLEANUP_PAGE_SIZE, EVENTS_INDEX, STATE_INDEX, type Clock } from './constants';
 import { readCheckpoint } from './consumer_loop';
 import { requireLogInfo } from './indices';
-import { raiseFence } from './state_store';
+import { nodeId, raiseFence } from './state_store';
 
 export interface CleanupOptions {
   readonly client: ElasticsearchClient;
@@ -91,5 +91,63 @@ export const runCleanup = async ({
     deleted += prefix.length;
     if (prefix.length < CLEANUP_PAGE_SIZE) break;
   }
+  return deleted;
+};
+
+/**
+ * §6 step 6: deletes node-scope cursors whose node doc is absent or whose `last_seen` is older
+ * than retention. The cursors are read first (search, not realtime), then the node docs
+ * (realtime), and each delete is conditional on the version read; a returning node heartbeats
+ * before touching its cursors, so either its heartbeat is seen or the delete conflicts.
+ * Resolves with the number of cursors deleted.
+ */
+export const collectAbandonedCursors = async ({
+  client,
+  logger,
+  clock,
+  retention,
+}: Omit<CleanupOptions, 'budget'>): Promise<number> => {
+  const response = await client.search<{ node?: string }>({
+    index: STATE_INDEX,
+    query: { bool: { filter: [{ term: { type: 'cursor' } }, { exists: { field: 'node' } }] } },
+    size: 10_000,
+    seq_no_primary_term: true,
+    _source: ['node'],
+  });
+  const cursors = response.hits.hits.flatMap(({ _id, _seq_no, _primary_term, _source }) =>
+    _id && _source?.node ? [{ id: _id, node: _source.node, seqNo: _seq_no, term: _primary_term }] : []
+  );
+  if (cursors.length === 0) return 0;
+
+  const nodes = [...new Set(cursors.map(({ node }) => node))];
+  const { docs } = await client.mget<{ last_seen?: string }>({
+    index: STATE_INDEX,
+    ids: nodes.map(nodeId),
+  });
+  const cutoff = clock.wall() - retention;
+  const abandonedNodes = new Set(
+    nodes.filter((_, i) => {
+      const doc = docs[i];
+      if ('error' in doc) return false; // unknown: keep
+      if (!doc.found) return true;
+      const lastSeen = Date.parse(doc._source?.last_seen ?? '');
+      return !Number.isNaN(lastSeen) && lastSeen < cutoff;
+    })
+  );
+  const abandoned = cursors.filter(({ node }) => abandonedNodes.has(node));
+  if (abandoned.length === 0) return 0;
+
+  const result = await client.bulk({
+    operations: abandoned.map(({ id, seqNo, term }) => ({
+      delete: { _index: STATE_INDEX, _id: id, if_seq_no: seqNo, if_primary_term: term },
+    })),
+  });
+  let deleted = 0;
+  result.items.forEach((item) => {
+    if (!item.delete?.error) deleted++;
+    else if (item.delete.status !== 404 && item.delete.status !== 409) {
+      logger.warn(`Pubsub cleanup could not delete a node cursor: ${item.delete.error.reason}`);
+    }
+  });
   return deleted;
 };

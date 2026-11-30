@@ -29,17 +29,17 @@ interface Peer {
 
 export interface MembershipOptions {
   readonly client: ElasticsearchClient;
-  readonly instanceId: string;
+  readonly kibanaUuid: string;
   readonly kibanaVersion: string;
   readonly clock: Clock;
   readonly timings: DurableTimings;
-  /** Keys this node can run now (hung keys excluded). */
+  /** Cluster-scope keys this node offers to run now (none on UI nodes; hung keys excluded). */
   readonly advertisedKeys: () => readonly string[];
 }
 
 /** Pinned wire format: every version must rank `(key, instance)` pairs identically. */
-export const rendezvousScore = (key: string, instanceId: string): string =>
-  createHash('sha256').update(`${key}\n${instanceId}`).digest('hex');
+export const rendezvousScore = (key: string, kibanaUuid: string): string =>
+  createHash('sha256').update(`${key}\n${kibanaUuid}`).digest('hex');
 
 /**
  * Heartbeats this node and keeps a local view of live peers. Ownership is rendezvous hashing over
@@ -49,19 +49,24 @@ export class Membership {
   private lastAck: number | undefined;
   private firstAck: number | undefined;
   private peers = new Map<string, Peer>();
+  /** Version of this node's last acknowledged heartbeat, for a conditional `leave`. */
+  private written: { seqNo: number; primaryTerm: number } | undefined;
 
   constructor(private readonly options: MembershipOptions) {}
 
-  /** Writes `node:<instanceId>`. Rejects on failure; self-liveness then lapses. */
+  /** Writes `node:<kibanaUuid>`. Rejects on failure; self-liveness then lapses. */
   public async heartbeat(): Promise<void> {
-    const { client, instanceId, kibanaVersion, clock } = this.options;
+    const { client, kibanaUuid, kibanaVersion, clock } = this.options;
     const document: NodeDoc = {
       type: 'node',
       keys: [...this.options.advertisedKeys()],
       last_seen: new Date(clock.wall()).toISOString(),
       kibana_version: kibanaVersion,
     };
-    await client.index({ index: STATE_INDEX, id: nodeId(instanceId), document });
+    const response = await client.index({ index: STATE_INDEX, id: nodeId(kibanaUuid), document });
+    const { _seq_no: seqNo, _primary_term: primaryTerm } = response;
+    this.written =
+      seqNo !== undefined && primaryTerm !== undefined ? { seqNo, primaryTerm } : undefined;
     const now = clock.monotonic();
     // Regaining liveness is a re-join: wait one interval so peers' fresh heartbeats show up in
     // the view before claiming keys (else every node recovering from ES 429s claims every key).
@@ -73,7 +78,7 @@ export class Membership {
 
   /** Reads all node docs. On failure the previous view is kept and nobody ages. */
   public async refreshView(): Promise<void> {
-    const { client, clock, timings, instanceId } = this.options;
+    const { client, clock, timings, kibanaUuid } = this.options;
     const response = await client.search<NodeDoc>({
       index: STATE_INDEX,
       query: { term: { type: 'node' } },
@@ -85,7 +90,7 @@ export class Membership {
     const next = new Map<string, Peer>();
     for (const hit of response.hits.hits) {
       const id = hit._id?.slice('node:'.length);
-      if (!id || id === instanceId || !hit._source || hit._seq_no === undefined) {
+      if (!id || id === kibanaUuid || !hit._source || hit._seq_no === undefined) {
         continue;
       }
       const seqNo = hit._seq_no as number;
@@ -122,9 +127,9 @@ export class Membership {
     if (!this.isActive() || !this.options.advertisedKeys().includes(key)) {
       return false;
     }
-    const { clock, timings, instanceId } = this.options;
+    const { clock, timings, kibanaUuid } = this.options;
     const now = clock.monotonic();
-    const mine = rendezvousScore(key, instanceId);
+    const mine = rendezvousScore(key, kibanaUuid);
     for (const [id, peer] of this.peers) {
       const alive = now - peer.changedAt < timings.peerLivenessTimeout;
       if (alive && peer.keys.has(key) && rendezvousScore(key, id) > mine) {
@@ -134,12 +139,21 @@ export class Membership {
     return true;
   }
 
-  /** Deletes this node's doc so peers take over without waiting for liveness to lapse. */
+  /**
+   * Deletes this node's doc so peers take over without waiting for liveness to lapse. Conditional
+   * on our last heartbeat, so a slow delete cannot remove the doc of a restart with the same uuid.
+   */
   public async leave(): Promise<void> {
+    if (!this.written) return;
     try {
-      await this.options.client.delete({ index: STATE_INDEX, id: nodeId(this.options.instanceId) });
+      await this.options.client.delete({
+        index: STATE_INDEX,
+        id: nodeId(this.options.kibanaUuid),
+        if_seq_no: this.written.seqNo,
+        if_primary_term: this.written.primaryTerm,
+      });
     } catch (error) {
-      if (statusCode(error) !== 404) {
+      if (statusCode(error) !== 404 && statusCode(error) !== 409) {
         throw error;
       }
     }
