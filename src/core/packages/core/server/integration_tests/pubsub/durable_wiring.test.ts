@@ -51,10 +51,10 @@ describe('durable pubsub wiring in Kibana', () => {
   it('creates the indices and heartbeats on start, and leaves on shutdown', async () => {
     const client = es.es.getClient();
     await waitFor(async () => (await nodeDocs(es)) === 1);
-    const { '.kibana-pubsub-events': events } = await client.indices.get({
-      index: '.kibana-pubsub-events',
-    });
+    // Through the alias; the concrete index is created with it.
+    const [events] = Object.values(await client.indices.get({ index: '.kibana-pubsub-events' }));
     expect(events.settings?.index?.number_of_shards).toBe('1');
+    expect(Object.keys(events.aliases ?? {})).toEqual(['.kibana-pubsub-events']);
 
     await kibana?.root.shutdown();
     kibana = undefined;

@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
 import { loggerMock } from '@kbn/logging-mocks';
 import { DEFAULT_TIMINGS, type Clock } from './constants';
 import { runWork, type ConsumerKey, type DeliveryHandler, type DrainContext } from './drain';
@@ -33,7 +32,9 @@ const createKey = (handler: DeliveryHandler): ConsumerKey => ({
   attempts: 0,
   invocationStartedAt: undefined,
   lastProgressAt: 0,
-  regressionSince: undefined,
+  aheadSince: undefined,
+  unsettled: undefined,
+  stopped: false,
 });
 
 const events = (seqNos: number[]): StoredEvent[] =>
@@ -47,7 +48,6 @@ const events = (seqNos: number[]): StoredEvent[] =>
   }));
 
 const createContext = (overrides: Partial<DrainContext> = {}): DrainContext => ({
-  client: elasticsearchClientMock.createElasticsearchClient(),
   logger: loggerMock.create(),
   clock,
   timings: DEFAULT_TIMINGS,
@@ -97,15 +97,6 @@ describe('runWork', () => {
     expect(key.attempts).toBe(1);
     expect(key.backoffUntil).toBeGreaterThan(0);
     expect(ctx.requestCycle).toHaveBeenCalledWith(key.backoffUntil);
-    expect(ctx.client.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        script: expect.objectContaining({
-          params: expect.objectContaining({
-            retry: expect.objectContaining({ head_seq_no: 7, attempts: 1 }),
-          }),
-        }),
-      })
-    );
   });
 
   it('does not start a handler for a key this node no longer owns', async () => {
@@ -123,14 +114,13 @@ describe('runWork', () => {
     expect(key.position).toBe(4);
   });
 
-  it('fails a handler that exceeds the timeout, after it settles', async () => {
+  it('frees the slot when a handler times out but keeps the key blocked until it settles', async () => {
     jest.useFakeTimers();
     let release: () => void = () => {};
     const key = createKey(
-      (_event, { signal }) =>
+      () =>
         new Promise<void>((resolve) => {
-          release = resolve;
-          signal.addEventListener('abort', () => undefined);
+          release = resolve; // ignores its abort signal
         })
     );
     const ctx = createContext();
@@ -138,17 +128,22 @@ describe('runWork', () => {
       type: 'events',
       key,
       uuid: 'u1',
-      events: events([5]),
-      scannedTo: 5,
+      events: events([5, 6]),
+      scannedTo: 6,
       more: false,
     });
-    jest.advanceTimersByTime(DEFAULT_TIMINGS.handlerTimeout + 1);
-    expect(key.busy).toBe(true);
-    release();
-    await done;
+    await jest.advanceTimersByTimeAsync(DEFAULT_TIMINGS.handlerTimeout + 1);
+    await done; // the drain (and its slot) ended at the timeout
     jest.useRealTimers();
     expect(key.attempts).toBe(1);
     expect(key.position).toBe(4);
+    expect(key.busy).toBe(true);
+    expect(key.invocationStartedAt).toBeDefined();
+
+    release();
+    await key.unsettled;
+    expect(key.busy).toBe(false);
+    expect(key.invocationStartedAt).toBeUndefined();
   });
 
   it('calls onHistoryLost before moving the cursor, and retries if the hook fails', async () => {
@@ -172,6 +167,12 @@ describe('runWork', () => {
     fail = false;
     await runWork(ctx, { type: 'lost', key, lost, recover });
     expect(order).toEqual(['hook', 'hook', 'recover']);
-    expect(ctx.logger.error).toHaveBeenCalledWith(expect.stringMatching(/reason: retention/));
+    expect(ctx.logger.error).toHaveBeenCalledWith(
+      expect.stringMatching(/lost events 5..9 to retention/)
+    );
+    // Logged before the cursor moves.
+    expect((ctx.logger.error as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+      recover.mock.invocationCallOrder[0]
+    );
   });
 });

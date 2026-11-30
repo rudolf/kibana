@@ -10,7 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { durableKey, EVENTS_INDEX, STATE_INDEX } from '../src/durable/constants';
-import { createEventsIndex, readLogInfo } from '../src/durable/indices';
+import { readLogInfo } from '../src/durable/indices';
 import { cursorId, fenceId } from '../src/durable/state_store';
 import {
   createNode,
@@ -119,43 +119,7 @@ describe('durable pubsub history loss', () => {
     expect(idsOf(log, 'test.c')).toEqual(range(3, 'new'));
   });
 
-  it('detects an events index replaced while running and continues on the new log', async () => {
-    const log: Delivery[] = [];
-    const lost: PubSubHistoryLost[] = [];
-    const a = await node({
-      name: 'a',
-      subscriptions: [recordingSubscription('a', 'test.c', log, { lost })],
-    });
-    for (const id of range(3)) await publish(a, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 3);
-
-    await client.indices.delete({ index: EVENTS_INDEX });
-    await createEventsIndex(client, false);
-    for (const id of range(2, 'n')) await publish(a, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 5);
-    expect(lost).toEqual([{ reason: 'log_replaced', fromSeqNo: 2 }]);
-    expect(idsOf(log, 'test.c')).toEqual([...range(3), ...range(2, 'n')]);
-  });
-
-  it('reports a lost state index as state_lost and restarts at the newest event', async () => {
-    const log: Delivery[] = [];
-    const lost: PubSubHistoryLost[] = [];
-    const a = await node({
-      name: 'a',
-      subscriptions: [recordingSubscription('a', 'test.c', log, { lost })],
-    });
-    for (const id of range(2)) await publish(a, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 2);
-
-    await client.indices.delete({ index: STATE_INDEX });
-    await waitFor(() => lost.length > 0);
-    expect(lost).toEqual([{ reason: 'state_lost' }]);
-    for (const id of range(2, 'n')) await publish(a, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 4);
-    expect(idsOf(log, 'test.c')).toEqual([...range(2), ...range(2, 'n')]);
-  });
-
-  it('rewinds a cursor that stays above the checkpoint (simulated checkpoint regression)', async () => {
+  const stoppedConsumer = async (corrupt: (id: string) => Promise<unknown>) => {
     const log: Delivery[] = [];
     const lost: PubSubHistoryLost[] = [];
     const a = await node({
@@ -164,16 +128,60 @@ describe('durable pubsub history loss', () => {
     });
     await publish(a, 'e0');
     await waitFor(() => idsOf(log, 'test.c').length >= 1);
-    // Simulates ES losing acknowledged writes: the stored position is ahead of the log.
-    await client.update({
+    await corrupt(cursorId(durableKey('test.c', TOPIC)));
+    await waitFor(() =>
+      a.logger.error.mock.calls.some(([message]) => String(message).includes('stopped'))
+    );
+    await publish(a, 'e1');
+    await sleep(2_000);
+    expect(idsOf(log, 'test.c')).toEqual(['e0']);
+    expect(lost).toEqual([]);
+    a.logger.error.mockClear(); // expected
+    return a;
+  };
+
+  it('stops a consumer whose position belongs to another events index', async () => {
+    await stoppedConsumer((id) =>
+      client.update({ index: STATE_INDEX, id, doc: { index_uuid: 'other' }, refresh: true })
+    );
+  });
+
+  it('stops a consumer whose position stays above the checkpoint (no rewind)', async () => {
+    await stoppedConsumer((id) =>
+      client.update({ index: STATE_INDEX, id, doc: { seq_no: 50 }, refresh: true })
+    );
+    const doc = await client.get<{ seq_no: number }>({
       index: STATE_INDEX,
       id: cursorId(durableKey('test.c', TOPIC)),
-      doc: { seq_no: 50 },
-      refresh: true,
     });
-    await waitFor(() => lost.length > 0, { timeout: 15_000 });
-    expect(lost).toEqual([{ reason: 'checkpoint_regression', fromSeqNo: 1, toSeqNo: 50 }]);
-    await publish(a, 'e1');
-    await waitFor(() => idsOf(log, 'test.c').includes('e1'));
+    expect(doc._source?.seq_no).toBe(50);
   });
+
+  it('stops a consumer whose position is missing', async () => {
+    await stoppedConsumer((id) => client.delete({ index: STATE_INDEX, id, refresh: true }));
+  });
+
+  it.each([
+    ['events', EVENTS_INDEX],
+    ['state', STATE_INDEX],
+  ])(
+    'disables durable on a node that finds only part of the storage (%s index lost)',
+    async (_, alias) => {
+      await node({ name: 'first', subscriptions: [] });
+      await client.indices.delete({ index: `${alias}-1` });
+      const second = createNode({ name: 'second', client, subscriptions: [], timings: {} });
+      nodes.push(second);
+      expect(await second.runtime.start()).toBe(false);
+      expect(second.logger.error).toHaveBeenCalledWith(
+        expect.stringMatching(/storage is incomplete.*disabled on this node/)
+      );
+      second.logger.error.mockClear();
+      // Nothing is auto-created by the running node's writes (publish, heartbeat): it stays lost.
+      await publish(nodes[0], 'x').catch(() => undefined);
+      await sleep(2_000);
+      expect(await client.indices.exists({ index: alias })).toBe(false);
+      nodes[0].logger.warn.mockClear();
+      nodes[0].logger.error.mockClear();
+    }
+  );
 });

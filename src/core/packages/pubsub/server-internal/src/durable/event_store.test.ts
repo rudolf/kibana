@@ -38,6 +38,7 @@ describe('event store', () => {
       index: '.kibana-pubsub-events',
       id: eventDocId('orders', 'test', 'x'),
       document: expect.objectContaining({ event_id: 'x', data_json: input.serializedData }),
+      require_alias: true,
     });
   });
 

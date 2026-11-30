@@ -23,6 +23,7 @@ import {
   TOPIC,
   waitFor,
   type Delivery,
+  FAST_TIMINGS,
   type TestEs,
   type NodeOptions,
   type TestNode,
@@ -177,6 +178,30 @@ describe('durable pubsub ownership and failover', () => {
       }
     }
     expect(log.some((entry) => entry.node === 'a')).toBe(true);
+  });
+
+  it('does not steal keys during a view outage longer than the liveness timeout', async () => {
+    const names = consumers(6);
+    const log: Delivery[] = [];
+    const make = (name: string) =>
+      node({ name, subscriptions: names.map((c) => recordingSubscription(name, c, log)) });
+    const a = make('a');
+    const b = make('b');
+    await startAll(a, b);
+    await sleep(4_000);
+    const fail = (api: string) => api === 'search';
+    a.faults.fail = fail;
+    b.faults.fail = fail;
+    await sleep(3 * FAST_TIMINGS.peerLivenessTimeout);
+    for (const id of range(5)) await publish(a, id);
+    await waitFor(() => names.every((n) => idsOf(log, n).length >= 5));
+    await sleep(1_500);
+    for (const n of names) {
+      const owner = ownerOf(n, ['a', 'b']);
+      expect(log.filter((d) => d.consumer === n).map((d) => d.node)).toEqual(Array(5).fill(owner));
+    }
+    a.faults.fail = undefined;
+    b.faults.fail = undefined;
   });
 
   it('retries a failing event at the head before later events', async () => {

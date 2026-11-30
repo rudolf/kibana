@@ -100,17 +100,42 @@ describe('durable pubsub node scope', () => {
     expect(idsOf(log, 'test.n', 'n2')).toEqual(['after']);
   });
 
-  it('collects the cursors of a node that left, and keeps those of a live node', async () => {
+  const ageCursor = (id: string) =>
+    client.update({
+      index: STATE_INDEX,
+      id,
+      doc: { touched_at: new Date(Date.now() - 10 * DAY).toISOString() },
+      refresh: true,
+    });
+
+  it('collects cursors not touched within retention, and keeps fresh ones', async () => {
     const log: Delivery[] = [];
     const sub = (label: string) => [recordingSubscription(label, 'test.n', log, { scope: 'node' })];
     const gone = await node({ name: 'gone', subscriptions: sub('gone'), backgroundTasks: false });
     await node({ name: 'live', subscriptions: sub('live'), backgroundTasks: false });
-    expect(await cursor(nodeCursor('test.n', 'gone'))).toBeDefined();
-    await gone.runtime.stop(); // deletes node:gone
+    await gone.runtime.stop();
+    await ageCursor(nodeCursor('test.n', 'gone')); // as if stopped more than retention ago
 
     await node({ name: 'cleaner', subscriptions: [] });
     await waitFor(async () => (await cursor(nodeCursor('test.n', 'gone'))) === undefined);
     expect(await cursor(nodeCursor('test.n', 'live'))).toBeDefined();
+  });
+
+  it('replays after stop, publish, cleanup and a restart in place within retention', async () => {
+    const log: Delivery[] = [];
+    const sub = (label: string) => [recordingSubscription(label, 'test.n', log, { scope: 'node' })];
+    const cleaner = await node({ name: 'cleaner', subscriptions: [] });
+    const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
+    await publish(cleaner, 'before');
+    await waitFor(() => idsOf(log, 'test.n', 'n1').includes('before'));
+    await first.runtime.stop(); // graceful: no node doc for UI nodes, cursor stays
+    for (const id of range(3, 'missed')) await publish(cleaner, id);
+    await sleep(3_000); // several cleanup passes run
+    expect(await cursor(nodeCursor('test.n', 'n1'))).toBeDefined();
+
+    await node({ name: 'n1-again', kibanaUuid: 'n1', subscriptions: sub('n1-again') });
+    await waitFor(() => idsOf(log, 'test.n', 'n1-again').length >= 3);
+    expect(idsOf(log, 'test.n', 'n1-again')).toEqual(range(3, 'missed'));
   });
 
   it('never collects the cursor of a live UI node stuck past retention: it gets onHistoryLost', async () => {
@@ -144,58 +169,53 @@ describe('durable pubsub node scope', () => {
     await waitFor(() => idsOf(log, 'test.n', 'ui').includes('fresh'));
   });
 
-  it.each(['node doc read', 'conditional delete'] as const)(
-    'keeps the cursor of a node restarting in place while GC runs (restart before the %s)',
-    async (gate) => {
-      const log: Delivery[] = [];
-      const lost: PubSubHistoryLost[] = [];
-      const sub = (label: string) => [
-        recordingSubscription(label, 'test.n', log, { scope: 'node', lost }),
-      ];
-      const publisher = await node({ name: 'p', subscriptions: [], backgroundTasks: false });
-      const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
-      await first.runtime.stop();
-      await publish(publisher, 'missed');
+  it('keeps the cursor of a node that restarts in place while a cleanup delete is in flight', async () => {
+    const log: Delivery[] = [];
+    const lost: PubSubHistoryLost[] = [];
+    const sub = (label: string) => [
+      recordingSubscription(label, 'test.n', log, { scope: 'node', lost }),
+    ];
+    const publisher = await node({ name: 'p', subscriptions: [], backgroundTasks: false });
+    const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
+    await first.runtime.stop();
+    await publish(publisher, 'missed');
+    await ageCursor(nodeCursor('test.n', 'n1'));
 
-      // A cleaner that has read the cursor; the node restarts before its next step.
-      let restarted: Promise<TestNode> | undefined;
-      const restart = () =>
-        (restarted ??= node({
-          name: 'n1-again',
-          kibanaUuid: 'n1',
-          subscriptions: sub('n1-again'),
-          backgroundTasks: false,
-        }));
-      const gated = new Proxy(client, {
-        get(target, prop) {
-          const value: unknown = Reflect.get(target, prop);
-          const name = gate === 'node doc read' ? 'mget' : 'bulk';
-          if (prop === name && typeof value === 'function') {
-            return async (...args: unknown[]) => {
-              await restart();
-              return (value as (...a: unknown[]) => unknown).apply(target, args);
-            };
-          }
-          return value;
-        },
-      });
-      await client.indices.refresh({ index: STATE_INDEX }); // the GC search is not realtime
-      const deleted = await collectAbandonedCursors({
-        client: gated,
-        logger: loggerMock.create(),
-        clock: systemClock,
-        retention: 7 * DAY,
-      });
+    // The cleaner has read the stale cursor; the node restarts (and touches) before the delete.
+    let restarted: Promise<TestNode> | undefined;
+    const gated = new Proxy(client, {
+      get(target, prop) {
+        const value: unknown = Reflect.get(target, prop);
+        if (prop === 'bulk' && typeof value === 'function') {
+          return async (...args: unknown[]) => {
+            restarted ??= node({
+              name: 'n1-again',
+              kibanaUuid: 'n1',
+              subscriptions: sub('n1-again'),
+              backgroundTasks: false,
+            });
+            await restarted;
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return value;
+      },
+    });
+    const deleted = await collectAbandonedCursors({
+      client: gated,
+      logger: loggerMock.create(),
+      clock: systemClock,
+      retention: 7 * DAY,
+    });
 
-      expect(restarted).toBeDefined(); // the gate was reached
-      expect(deleted).toBe(0);
-      expect(await cursor(nodeCursor('test.n', 'n1'))).toBeDefined();
-      await waitFor(() => idsOf(log, 'test.n', 'n1-again').includes('missed'));
-      expect(lost).toEqual([]);
-    }
-  );
+    expect(restarted).toBeDefined(); // the gate was reached
+    expect(deleted).toBe(0);
+    expect(await cursor(nodeCursor('test.n', 'n1'))).toBeDefined();
+    await waitFor(() => idsOf(log, 'test.n', 'n1-again').includes('missed'));
+    expect(lost).toEqual([]);
+  });
 
-  it('does not let a node that lost a key persist a stale advance over a rewind', async () => {
+  it('does not let a node that lost a key persist a stale in-memory advance', async () => {
     const log: Delivery[] = [];
     const key = durableKey('test.c', TOPIC);
     // `winner` outranks `loser` for the key, so `loser` owns it only until `winner` joins.
@@ -212,7 +232,7 @@ describe('durable pubsub node scope', () => {
     await node({ name: winner, subscriptions: sub(winner), timings });
     await sleep(5_000); // the old owner sees the new one and loses the key
 
-    // Simulates the new owner's checkpoint-regression rewind of the stored position.
+    // Any lower stored value (here set directly) must not be raised by a node that no longer runs the key.
     await client.update({
       index: STATE_INDEX,
       id: cursorId(key),
@@ -223,7 +243,7 @@ describe('durable pubsub node scope', () => {
     expect((await cursor(cursorId(key)))?.seq_no).toBe(-1);
   });
 
-  it('withdraws cluster-scope keys when hung node-scope handlers hold every slot', async () => {
+  it('lets hung node-scope handlers block only their own keys, not other keys or cleanup', async () => {
     const log: Delivery[] = [];
     const key = durableKey('test.c', TOPIC);
     const [owner, other] = ['h1', 'h2'].sort((x, y) =>
@@ -238,8 +258,21 @@ describe('durable pubsub node scope', () => {
     });
     await node({ name: other, subscriptions: [recordingSubscription(other, 'test.c', log)] });
     await sleep(4_000);
+    await publish(
+      nodes[0],
+      'old',
+      {},
+      { acceptedAt: new Date(Date.now() - 10 * DAY).toISOString() }
+    );
     await publish(nodes[0], 'e0');
-    await waitFor(() => idsOf(log, 'test.c', other).includes('e0'), { timeout: 20_000 });
-    expect(idsOf(log, 'test.c', owner)).toEqual([]);
+    // Five hung invocations (slots: 5) time out and free their slots; the owner keeps its key.
+    await waitFor(() => idsOf(log, 'test.c', owner).includes('e0'), { timeout: 20_000 });
+    expect(idsOf(log, 'test.c', other)).toEqual([]);
+    // Cleanup still runs: the expired event is deleted.
+    await waitFor(async () => {
+      await client.indices.refresh({ index: '.kibana-pubsub-events' });
+      const { count } = await client.count({ index: '.kibana-pubsub-events' });
+      return count === 1;
+    });
   });
 });

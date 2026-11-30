@@ -44,7 +44,8 @@ export const FAST_TIMINGS: DurableTimings = {
   retryCap: 400,
   backpressureBase: 100,
   backpressureCap: 1_000,
-  regressionGrace: 1_000,
+  failoverGrace: 1_000,
+  touchInterval: 600_000,
   noProgressWarning: 60_000,
   cleanupInterval: 300,
   cleanupBudget: 2_000,
@@ -67,7 +68,10 @@ export const startEs = async (): Promise<TestEs> => {
 };
 
 export const deleteIndices = async (client: ElasticsearchClient): Promise<void> => {
-  await client.indices.delete({ index: [EVENTS_INDEX, STATE_INDEX] }, { ignore: [404] });
+  await client.indices.delete({
+    index: [`${EVENTS_INDEX}-1`, `${STATE_INDEX}-1`],
+    ignore_unavailable: true,
+  });
 };
 
 /** Per-node fault injection: `killed` fails every call; `fail(api)` fails selected calls. */

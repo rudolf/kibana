@@ -133,6 +133,32 @@ describe('Membership', () => {
     expect(membership.owns(key)).toBe(false);
   });
 
+  it('ages peers only up to the last successful view, so a view outage never steals keys', async () => {
+    const key = keyWonBy('peer', 'me');
+    const { client, membership, advance } = setup([key]);
+    await membership.heartbeat();
+    advance(DEFAULT_TIMINGS.heartbeatInterval);
+    client.search.mockResolvedValueOnce(view([{ id: 'peer', seqNo: 1, keys: [key] }]));
+    await membership.refreshView();
+    client.search.mockRejectedValue(new Error('503'));
+    for (
+      let t = 0;
+      t < 3 * DEFAULT_TIMINGS.peerLivenessTimeout;
+      t += DEFAULT_TIMINGS.heartbeatInterval
+    ) {
+      advance(DEFAULT_TIMINGS.heartbeatInterval);
+      await membership.heartbeat();
+      await expect(membership.refreshView()).rejects.toThrow();
+    }
+    expect(membership.owns(key)).toBe(false);
+  });
+
+  it('treats an incomplete view as a failed read', async () => {
+    const { client, membership } = setup([]);
+    client.search.mockResolvedValueOnce({ hits: { total: { value: 2 }, hits: [] } } as never);
+    await expect(membership.refreshView()).rejects.toThrow(/incomplete/);
+  });
+
   it('ignores a peer doc first seen with a stale last_seen, and peers not advertising the key', async () => {
     const key = keyWonBy('ghost', 'me');
     const { client, membership, advance } = setup([key]);
