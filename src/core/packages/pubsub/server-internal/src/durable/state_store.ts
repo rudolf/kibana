@@ -9,7 +9,6 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { STATE_INDEX } from './constants';
-import { statusCode } from './indices';
 
 /**
  * Script sources are constants (cached by ES, stable across versions); inputs are params.
@@ -64,26 +63,30 @@ export interface CursorPosition {
   readonly touchedAt?: string;
 }
 
-/** Creates a cursor if absent. Resolves `false` if it already existed. */
-export const createCursor = async (
+/**
+ * One idempotent write per cursor at startup: creates it at `seqNo` if absent, otherwise keeps its
+ * position. A node-scope cursor is touched by the same write, so its version changes and a racing
+ * cleanup delete fails (§13); there is no moment between creating and touching.
+ */
+export const ensureCursor = async (
   client: ElasticsearchClient,
   { key, uuid, seqNo, node, touchedAt }: CursorPosition
-): Promise<boolean> => {
-  const document: CursorDoc = {
+): Promise<void> => {
+  const upsert: CursorDoc = {
     type: 'cursor',
     index_uuid: uuid,
     seq_no: seqNo,
     ...(node ? { node, touched_at: touchedAt } : {}),
   };
-  try {
-    await client.create({ index: STATE_INDEX, id: cursorId(key), document, require_alias: true });
-    return true;
-  } catch (error) {
-    if (statusCode(error) === 409) {
-      return false;
-    }
-    throw error;
-  }
+  await client.update({
+    index: STATE_INDEX,
+    id: cursorId(key),
+    require_alias: true,
+    retry_on_conflict: RETRY_ON_CONFLICT,
+    // An empty `doc` leaves an existing cluster-scope cursor untouched (a noop).
+    doc: node ? { touched_at: touchedAt } : {},
+    upsert,
+  });
 };
 
 /**

@@ -50,6 +50,7 @@ export const FAST_TIMINGS: DurableTimings = {
   cleanupInterval: 300,
   cleanupBudget: 2_000,
   shutdownGrace: 300,
+  storageGrace: 2_000,
 };
 
 export interface TestEs {

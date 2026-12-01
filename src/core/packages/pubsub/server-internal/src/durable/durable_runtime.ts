@@ -30,7 +30,7 @@ import type { KeyInfo, Keys, LoopEvent } from './loop_model';
 import { initialRecord } from './loop_rules';
 import { initialMembership, leave, membershipMachine, membershipRound, owns } from './membership';
 import { repeat } from './repeat';
-import { startup } from './startup';
+import { startupAction, startupMachine, type StartupState } from './startup';
 import { touchCursors } from './state_store';
 import { WakeSignal } from './wake_signal';
 
@@ -64,7 +64,7 @@ const START_ATTEMPTS = 5;
 const { sleep } = realClock;
 
 /**
- * The durable pub/sub runtime of one node: a linear startup, then the membership machine, the
+ * The durable pub/sub runtime of one node: the startup machine, then the membership machine, the
  * consumption machine, and plain repeats for cleanup, the node-scope touch and the long-poll.
  */
 export class DurableRuntime {
@@ -98,8 +98,8 @@ export class DurableRuntime {
 
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
-    const { client, serverless, subscriptions, clock, kibanaUuid, logger } = this.options;
-    const outcome = await startup({
+    const { client, serverless, subscriptions, clock, kibanaUuid, logger, timings } = this.options;
+    const action = startupAction({
       client,
       serverless,
       clusterKeys: subscriptions
@@ -110,13 +110,24 @@ export class DurableRuntime {
       wall: () => clock.wall(),
       random: () => clock.random(),
       sleep,
-      signal: this.stopping.signal,
-      attempts: START_ATTEMPTS,
+      storageGrace: timings.storageGrace,
     });
-    if (outcome.type === 'DISABLED') {
-      logger.error(`Durable pubsub is disabled on this node: ${outcome.reason}`);
-      return false;
-    }
+    const machine = startupMachine(action, START_ATTEMPTS);
+    let state: StartupState = machine.initialState;
+    await this.drive('startup', machine, (step) => {
+      state = step.state;
+      const { event } = step;
+      if (event.type === 'retrying') {
+        logger.warn(
+          `Pubsub startup failed (attempt ${event.attempt}), retrying in ${event.delay}ms: ${event.error}`
+        );
+      }
+      if (event.type === 'disabled') {
+        logger.error(`Durable pubsub is disabled on this node: ${event.reason}`);
+      }
+    });
+    // Still STARTING: Kibana is stopping, or the machine failed (logged by `drive`).
+    if (state.type !== 'ACTIVE') return false;
     this.startBackground();
     return true;
   }

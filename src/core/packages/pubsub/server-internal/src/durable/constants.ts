@@ -41,6 +41,8 @@ export interface DurableTimings {
   readonly cleanupInterval: number;
   readonly cleanupBudget: number;
   readonly shutdownGrace: number;
+  /** At startup, how long incomplete storage is polled (a peer may be creating it) before it disables durable. */
+  readonly storageGrace: number;
 }
 
 export const DEFAULT_TIMINGS: DurableTimings = {
@@ -64,6 +66,7 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   cleanupInterval: 60_000,
   cleanupBudget: 20_000,
   shutdownGrace: 3_000,
+  storageGrace: 30_000,
 };
 
 /** A DELIVER step longer than this is logged with its slowest key. */

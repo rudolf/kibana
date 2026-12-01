@@ -7,12 +7,15 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import type { errors as EsErrors } from '@elastic/elasticsearch';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
+import { isRetryableEsClientError } from '@kbn/core-elasticsearch-server-utils';
+import type { Sleep } from '@kbn/core-base-server-internal';
 import type {
   IndicesIndexSettings,
   MappingTypeMapping,
 } from '@elastic/elasticsearch/lib/api/types';
-import { EVENTS_INDEX, STATE_INDEX } from './constants';
+import { errorMessage, EVENTS_INDEX, STATE_INDEX } from './constants';
 
 const keyword = { type: 'keyword' } as const;
 
@@ -88,11 +91,25 @@ const createWithAlias = async (
   }
 };
 
-type StorageState = 'alias' | 'missing' | 'invalid';
+/** What one of the two names resolves to: our alias, nothing, or something that is not an alias. */
+export type StorageState = 'alias' | 'missing' | 'invalid';
 
 const storageState = async (client: ElasticsearchClient, alias: string): Promise<StorageState> => {
   if (await client.indices.existsAlias({ name: alias })) return 'alias';
   return (await client.indices.exists({ index: alias })) ? 'invalid' : 'missing';
+};
+
+/**
+ * §13: storage is created only on first use, when neither index exists. One without the other
+ * is lost storage (or a peer between its two creates), never something to repair by creating.
+ */
+export const classifyStorage = (
+  events: StorageState,
+  state: StorageState
+): 'ready' | 'create' | 'incomplete' => {
+  if (events === 'alias' && state === 'alias') return 'ready';
+  if (events === 'missing' && state === 'missing') return 'create';
+  return 'incomplete';
 };
 
 /** Reads the events index UUID and shard count; `undefined` if the index does not exist. */
@@ -126,34 +143,89 @@ export const requireLogInfo = async (client: ElasticsearchClient): Promise<LogIn
   return info;
 };
 
+export type StorageOutcome =
+  | { readonly type: 'ready'; readonly uuid: string }
+  /** Lost or foreign storage: an operator restores both indices or deletes both. */
+  | {
+      readonly type: 'storage_incomplete';
+      readonly events: StorageState;
+      readonly state: StorageState;
+    }
+  | { readonly type: 'wrong_shard_count'; readonly shards: number }
+  /** A transient Elasticsearch failure, or indices that are not yet readable: try again. */
+  | { readonly type: 'retryable'; readonly error: string };
+
+/** A transient Elasticsearch failure as an outcome; anything else is rethrown, never retried. */
+export const retryableOutcome = (error: unknown): { type: 'retryable'; error: string } => {
+  if (isRetryableEsClientError(error as EsErrors.ElasticsearchClientError)) {
+    return { type: 'retryable', error: errorMessage(error) };
+  }
+  throw error;
+};
+
+const POLL_INTERVAL = 1_000;
+const READY_TIMEOUT = '10s';
+
+/** Whether both indices have an active primary, waiting up to `READY_TIMEOUT` for it. */
+const waitUntilReadable = async (client: ElasticsearchClient): Promise<boolean> => {
+  const health = await client.cluster.health(
+    { index: [EVENTS_INDEX, STATE_INDEX], wait_for_status: 'yellow', timeout: READY_TIMEOUT },
+    // A timeout answers 408 with a body; it is an outcome here, not an error.
+    { ignore: [408] }
+  );
+  return !health.timed_out;
+};
+
+export interface EnsureStorageOptions {
+  readonly client: ElasticsearchClient;
+  readonly serverless: boolean;
+  /** How long an incomplete state is polled before it is reported. */
+  readonly grace: number;
+  readonly sleep: Sleep;
+  readonly signal?: AbortSignal;
+}
+
 /**
- * Startup steps 1–3: create both indices and aliases on first use (neither exists); any other
- * partial state is a disaster for an operator, so durable pub/sub is disabled on this node.
- * Also checks the events index has one shard.
+ * Startup steps 1–3 as one idempotent action, safe to repeat and to run on several nodes at once:
+ * creates both indices and aliases on first use (a concurrent creator is success), waits for an
+ * incomplete state to settle (a peer may be between its two creates) and for both indices to be
+ * readable, then checks the events index has one shard. Never creates one index without the other.
  */
-export const ensureIndices = async (
-  client: ElasticsearchClient,
-  serverless: boolean
-): Promise<LogInfo> => {
-  let events = await storageState(client, EVENTS_INDEX);
-  let state = await storageState(client, STATE_INDEX);
-  if (events === 'missing' && state === 'missing') {
-    await createWithAlias(client, STATE_INDEX, STATE_MAPPINGS, serverless);
-    await createWithAlias(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
-    events = await storageState(client, EVENTS_INDEX);
-    state = await storageState(client, STATE_INDEX);
+export const ensureStorage = async ({
+  client,
+  serverless,
+  grace,
+  sleep,
+  signal,
+}: EnsureStorageOptions): Promise<StorageOutcome> => {
+  try {
+    let created = false;
+    let waited = 0;
+    for (;;) {
+      const events = await storageState(client, EVENTS_INDEX);
+      const state = await storageState(client, STATE_INDEX);
+      const storage = classifyStorage(events, state);
+      if (storage === 'ready') break;
+      if (storage === 'create' && !created) {
+        await createWithAlias(client, STATE_INDEX, STATE_MAPPINGS, serverless);
+        await createWithAlias(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+        created = true;
+        continue;
+      }
+      if (waited >= grace || signal?.aborted) {
+        return { type: 'storage_incomplete', events, state };
+      }
+      await sleep(POLL_INTERVAL, signal);
+      waited += POLL_INTERVAL;
+    }
+    if (!(await waitUntilReadable(client))) {
+      return { type: 'retryable', error: `pubsub indices are not readable after ${READY_TIMEOUT}` };
+    }
+    const { uuid, shards } = await requireLogInfo(client);
+    return shards === 1 ? { type: 'ready', uuid } : { type: 'wrong_shard_count', shards };
+  } catch (error) {
+    return retryableOutcome(error);
   }
-  if (events !== 'alias' || state !== 'alias') {
-    throw new Error(
-      `Pubsub storage is incomplete (events: ${events}, state: ${state}). Restore both ` +
-        `"${EVENTS_INDEX}" and "${STATE_INDEX}" or delete both; durable pub/sub is disabled on this node.`
-    );
-  }
-  const info = await requireLogInfo(client);
-  if (info.shards !== 1) {
-    throw new Error(`Index "${EVENTS_INDEX}" has ${info.shards} shards; exactly 1 is required.`);
-  }
-  return info;
 };
 
 /**
