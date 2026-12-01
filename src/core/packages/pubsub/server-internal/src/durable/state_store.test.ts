@@ -8,7 +8,7 @@
  */
 
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { ensureCursor } from './state_store';
+import { ensureCursor, touchCursors } from './state_store';
 
 describe('ensureCursor', () => {
   it('creates a cluster-scope cursor if absent and leaves an existing one untouched', async () => {
@@ -40,6 +40,30 @@ describe('ensureCursor', () => {
         doc: { touched_at: touchedAt },
         upsert: { type: 'cursor', node: 'me', index_uuid: 'u1', seq_no: 7, touched_at: touchedAt },
       })
+    );
+  });
+});
+
+describe('touchCursors', () => {
+  const keys = ['p.n:orders:me', 'p.m:orders:me'];
+
+  it('touches every cursor in one request', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    client.bulk.mockResolvedValue({ items: [{ update: {} }, { update: {} }] } as never);
+    await touchCursors(client, keys, 'now');
+    expect(client.bulk).toHaveBeenCalledTimes(1);
+    await touchCursors(client, [], 'now');
+    expect(client.bulk).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects naming the cursors it could not touch', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    const error = { type: 'document_missing_exception', reason: 'document missing' };
+    client.bulk.mockResolvedValue({
+      items: [{ update: {} }, { update: { status: 404, error } }],
+    } as never);
+    await expect(touchCursors(client, keys, 'now')).rejects.toThrow(
+      'could not touch "p.m:orders:me" (document missing)'
     );
   });
 });

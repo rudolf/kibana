@@ -90,8 +90,9 @@ export const ensureCursor = async (
 };
 
 /**
- * Writes `touched_at` on this node's node-scope cursors (at start and periodically, regardless of
- * progress). The version changes, so a cleaner that read the old one fails its conditional delete.
+ * Writes `touched_at` on this node's node-scope cursors (periodically, regardless of progress).
+ * The version changes, so a cleaner that read the old one fails its conditional delete. Rejects
+ * if any cursor could not be touched (a missing one was collected or lost).
  */
 export const touchCursors = async (
   client: ElasticsearchClient,
@@ -99,13 +100,19 @@ export const touchCursors = async (
   now: string
 ): Promise<void> => {
   if (keys.length === 0) return;
-  await client.bulk({
+  const response = await client.bulk({
     require_alias: true,
     operations: keys.flatMap((key) => [
       { update: { _index: STATE_INDEX, _id: cursorId(key), retry_on_conflict: RETRY_ON_CONFLICT } },
       { doc: { touched_at: now } },
     ]),
   });
+  const failed = response.items.flatMap(({ update }, i) =>
+    update?.error ? [`"${keys[i]}" (${update.error.reason ?? update.error.type})`] : []
+  );
+  if (failed.length > 0) {
+    throw new Error(`could not touch ${failed.join(', ')}`);
+  }
 };
 
 /** Realtime read of cursors and one fence. Missing docs are absent from the maps. */

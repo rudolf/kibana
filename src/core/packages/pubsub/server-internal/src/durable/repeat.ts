@@ -8,6 +8,7 @@
  */
 
 import type { Sleep } from '@kbn/core-base-server-internal';
+import { backoffDelay } from './constants';
 
 export interface RepeatOptions {
   /** Delay before each run; `failures` counts consecutive failures (0 after a success). */
@@ -38,3 +39,14 @@ export const repeat = async (
     }
   }
 };
+
+/**
+ * Delay before the next checkpoint long-poll: at least `floor`, also after a success, so a poll
+ * that answers at once without advancing cannot spin. Failures back off with full jitter.
+ * Waking is not delayed: the poll that saw the advance has already returned.
+ */
+export const pollDelay = (
+  failures: number,
+  sample: number,
+  { floor, base, cap }: { readonly floor: number; readonly base: number; readonly cap: number }
+): number => Math.max(floor, failures === 0 ? 0 : backoffDelay(sample, failures, base, cap));

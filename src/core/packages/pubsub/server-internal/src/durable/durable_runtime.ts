@@ -12,7 +12,6 @@ import type { Logger } from '@kbn/logging';
 import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
 import { realClock, run, type StateActionMachine, type Step } from '@kbn/core-base-server-internal';
 import {
-  backoffDelay,
   CLEANUP_KEY,
   durableKey,
   errorMessage,
@@ -29,7 +28,7 @@ import { loopMachine } from './loop_machine';
 import type { KeyInfo, Keys, LoopEvent } from './loop_model';
 import { initialRecord } from './loop_rules';
 import { initialMembership, leave, membershipMachine, membershipRound, owns } from './membership';
-import { repeat } from './repeat';
+import { pollDelay, repeat } from './repeat';
 import { startupAction, startupMachine, type StartupState } from './startup';
 import { touchCursors } from './state_store';
 import { WakeSignal } from './wake_signal';
@@ -195,9 +194,9 @@ export class DurableRuntime {
       if (checkpoint !== known) this.wake.wake();
       known = checkpoint;
     };
-    const { backpressureBase: base, backpressureCap: cap } = timings;
+    const { minCycleInterval: floor, backpressureBase: base, backpressureCap: cap } = timings;
     void repeat(poll, {
-      delay: (failures) => (failures === 0 ? 0 : backoffDelay(clock.random(), failures, base, cap)),
+      delay: (failures) => pollDelay(failures, clock.random(), { floor, base, cap }),
       sleep,
       signal: this.stopping.signal,
       onError: (error) => logger.debug(`Pubsub checkpoint poll failed: ${errorMessage(error)}`),
