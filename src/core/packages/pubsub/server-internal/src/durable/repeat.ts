@@ -43,7 +43,6 @@ export const repeat = async (
 /**
  * Delay before the next checkpoint long-poll: at least `floor`, also after a success, so a poll
  * that answers at once without advancing cannot spin. Failures back off with full jitter.
- * Waking is not delayed: the poll that saw the advance has already returned.
  */
 export const pollDelay = (
   failures: number,

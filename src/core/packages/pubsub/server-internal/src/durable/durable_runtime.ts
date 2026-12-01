@@ -194,6 +194,8 @@ export class DurableRuntime {
       if (checkpoint !== known) this.wake.wake();
       known = checkpoint;
     };
+    // The loop pauses `minCycleInterval` between cycles anyway, so pausing the poll as long
+    // delays no wake-up that the loop could have acted on.
     const { minCycleInterval: floor, backpressureBase: base, backpressureCap: cap } = timings;
     void repeat(poll, {
       delay: (failures) => pollDelay(failures, clock.random(), { floor, base, cap }),
