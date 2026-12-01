@@ -23,10 +23,49 @@ export interface CleanupOptions {
   readonly budget: number;
 }
 
+/** Why a cleanup pass ended. */
+export type CleanupStop =
+  /** Nothing has been published. */
+  | 'empty'
+  | 'nothing_expired'
+  /** The page ended the expired prefix. */
+  | 'done'
+  /** The events index was replaced after the fence was raised; nothing more was deleted. */
+  | 'log_replaced'
+  /** Some deletes failed; the next pass retries them instead of searching again now. */
+  | 'deletes_failed'
+  | 'budget';
+
+export interface CleanupResult {
+  /** Events this pass deleted. */
+  readonly deleted: number;
+  readonly stopped: CleanupStop;
+}
+
 /**
- * Deletes the leading `_seq_no` prefix of expired events (§6), raising the fence before deleting.
- * Concurrent cleaners are harmless: fences are maxima and deletes are conditional.
- * Resolves with the number of events deleted.
+ * The leading run of `hits` (ascending `_seq_no`) accepted more than `retention` ago. It ends at
+ * the first younger or undated event, so a skewed publisher clock delays deletion and never lets
+ * the fence jump over a young event; a future-dated event counts as accepted now.
+ */
+export const expiredPrefix = <T extends { readonly _source?: { readonly accepted_at?: string } }>(
+  hits: readonly T[],
+  now: number,
+  retention: number
+): T[] => {
+  const cutoff = now - retention;
+  const firstYoung = hits.findIndex((hit) => {
+    const acceptedAt = Date.parse(hit._source?.accepted_at ?? '');
+    return Number.isNaN(acceptedAt) || Math.min(acceptedAt, now) >= cutoff;
+  });
+  return firstYoung === -1 ? [...hits] : hits.slice(0, firstYoung);
+};
+
+/**
+ * Deletes the leading `_seq_no` prefix of expired events (§6), a page at a time, in a fixed order:
+ * raise the fence over the page, check the log is still the one fenced, delete exact versions.
+ * A crash or failure anywhere leaves at most a fence without deletes (a false history-lost
+ * signal), never a delete without a fence. Concurrent cleaners are harmless: fences are maxima
+ * and deletes are conditional.
  */
 export const runCleanup = async ({
   client,
@@ -34,13 +73,14 @@ export const runCleanup = async ({
   clock,
   retention,
   budget,
-}: CleanupOptions): Promise<number> => {
+}: CleanupOptions): Promise<CleanupResult> => {
   const started = clock.monotonic();
   let deleted = 0;
+  const stop = (stopped: CleanupStop): CleanupResult => ({ deleted, stopped });
   while (clock.monotonic() - started < budget) {
     const { uuid } = await requireLogInfo(client);
     const checkpoint = await readCheckpoint(client);
-    if (checkpoint < 0) break;
+    if (checkpoint < 0) return stop('empty');
 
     const response = await client.fleet.search<{ accepted_at: string }>({
       index: EVENTS_INDEX,
@@ -56,20 +96,18 @@ export const runCleanup = async ({
     if (response.timed_out || response._shards.failed > 0) {
       throw new Error('cleanup search failed');
     }
-
-    // Stop at the first young event: a skewed publisher clock delays deletion, never jumps it.
-    const now = clock.wall();
-    const cutoff = now - retention;
-    const { hits } = response.hits;
-    const firstYoung = hits.findIndex((hit) => {
-      const acceptedAt = Date.parse(hit._source?.accepted_at ?? '');
-      return Number.isNaN(acceptedAt) || Math.min(acceptedAt, now) >= cutoff;
-    });
-    const prefix = firstYoung === -1 ? hits : hits.slice(0, firstYoung);
-    if (prefix.length === 0) break;
+    const prefix = expiredPrefix(response.hits.hits, clock.wall(), retention);
+    if (prefix.length === 0) return stop('nothing_expired');
 
     await raiseFence(client, uuid, prefix[prefix.length - 1]._seq_no as number);
-    if ((await requireLogInfo(client)).uuid !== uuid) break;
+    const { uuid: current } = await requireLogInfo(client);
+    if (current !== uuid) {
+      logger.error(
+        `Pubsub cleanup stopped: the events index was replaced while cleaning (${uuid} → ${current}). ` +
+          'No event of the new index was deleted.'
+      );
+      return stop('log_replaced');
+    }
 
     const result = await client.bulk({
       operations: prefix.map((hit) => ({
@@ -81,16 +119,21 @@ export const runCleanup = async ({
         },
       })),
     });
-    result.items.forEach((item) => {
-      const status = item.delete?.status ?? 200;
-      if (item.delete?.error && status !== 404 && status !== 409) {
-        logger.warn(`Pubsub cleanup could not delete an event: ${item.delete.error.reason}`);
-      }
-    });
-    deleted += prefix.length;
-    if (prefix.length < CLEANUP_PAGE_SIZE) break;
+    // 404 and 409: another cleaner deleted it first.
+    const failures = result.items.flatMap(({ delete: item }) =>
+      item?.error && item.status !== 404 && item.status !== 409 ? [item.error] : []
+    );
+    deleted += result.items.filter((item) => item.delete?.result === 'deleted').length;
+    if (failures.length > 0) {
+      logger.warn(
+        `Pubsub cleanup could not delete ${failures.length} events: ` +
+          `${failures[0].reason ?? failures[0].type}`
+      );
+      return stop('deletes_failed');
+    }
+    if (prefix.length < CLEANUP_PAGE_SIZE) return stop('done');
   }
-  return deleted;
+  return stop('budget');
 };
 
 /**

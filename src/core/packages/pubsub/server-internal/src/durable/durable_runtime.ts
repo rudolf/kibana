@@ -291,10 +291,12 @@ export class DurableRuntime {
     if (!this.owns(CLEANUP_KEY)) return;
     const { client, logger, clock, retention, timings } = this.options;
     const budget = timings.cleanupBudget;
-    const deleted = await runCleanup({ client, logger, clock, retention, budget });
+    const { deleted, stopped } = await runCleanup({ client, logger, clock, retention, budget });
     const cursors = await collectAbandonedCursors({ client, logger, clock, retention });
     if (deleted + cursors > 0) {
-      logger.debug(`Pubsub cleanup deleted ${deleted} events and ${cursors} node cursors.`);
+      logger.debug(
+        `Pubsub cleanup deleted ${deleted} events (${stopped}) and ${cursors} node cursors.`
+      );
     }
   }
 

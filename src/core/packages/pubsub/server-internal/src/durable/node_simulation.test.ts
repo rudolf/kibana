@@ -8,36 +8,37 @@
  */
 
 import { run, type Step } from '@kbn/core-base-server-internal';
-import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
 import { loggerMock } from '@kbn/logging-mocks';
+import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
 import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
-import type { StoredEvent } from './event_store';
 import { withFacts } from './loop_actions';
 import { loopMachine, type LoopActions } from './loop_machine';
 import type { KeyRecord, LoopEvent, LoopState } from './loop_model';
 import { duePositions, initialRecord, readableIds } from './loop_rules';
 import { C, config, N, timings } from './loop_test_helpers';
 import { scheduler } from './scheduler_test_helpers';
+import { append, scriptedStore } from './scripted_store.mock';
 import { WakeSignal } from './wake_signal';
 
+const WALL = Date.parse('2026-01-10T00:00:00Z');
+const DAY = 24 * 3600_000;
+const RETENTION = 7 * DAY;
+
 /**
- * A whole node on virtual time: the real consumption machine, DELIVER, wake signal and rules,
- * with ES scripted in memory (log, cursors, fence, checkpoint, injected search failures).
+ * A whole node on virtual time: the real consumption machine, DELIVER, wake signal, rules and
+ * retention cleanup, with ES scripted in memory (log, cursors, fence, checkpoint, injected search
+ * failures).
  */
 const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const time = scheduler();
   const trace: string[] = [];
-  const log: StoredEvent[] = [];
-  const es = {
-    checkpoint: -1,
-    fence: -1,
-    failSearches: 0,
-    cursors: new Map([
-      [C, 4],
-      [N, 4],
-    ]),
-  };
+  const { store, client } = scriptedStore((write) => {
+    if (write.type === 'cursor') trace.push(`write ${write.id}@${write.seqNo}`);
+  });
+  store.cursors.set(C, 4).set(N, 4);
+  const es = Object.assign(store, { failSearches: 0 });
+  const fence = () => es.fences.get(es.uuid) ?? -1;
   let owned: ReadonlySet<string> = new Set([C]);
   const handlers = new Map<string, DeliveryHandler>();
   const stop = new AbortController();
@@ -46,18 +47,6 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const hung = new Map<string, boolean>();
   const logger = loggerMock.create();
   logger.error.mockImplementation((message) => void trace.push(`log ${String(message)}`));
-  const client = elasticsearchClientMock.createElasticsearchClient();
-  client.bulk.mockImplementation((async ({
-    operations,
-  }: {
-    operations: Array<{ update?: { _id: string }; script?: { params: { seq_no: number } } }>;
-  }) => {
-    const id = operations[0].update?._id.slice('cursor:'.length) ?? '';
-    const seqNo = operations[1].script?.params.seq_no ?? -1;
-    es.cursors.set(id, Math.max(es.cursors.get(id) ?? -1, seqNo));
-    trace.push(`write ${id}@${seqNo}`);
-    return { items: [{ update: { status: 200 } }] };
-  }) as never);
 
   const spec = (key: string, scope: 'cluster' | 'node'): KeySpec => ({
     key,
@@ -91,7 +80,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
           ])
         );
-        const reads = { checkpoint: es.checkpoint, uuid: 'u1', cursors, fence: es.fence };
+        const reads = { checkpoint: es.checkpoint, uuid: es.uuid, cursors, fence: fence() };
         return { type: 'read', owned, settled, at, reads };
       }),
     search: ({ checkpoint }, groups) =>
@@ -102,11 +91,11 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
         }
         const items = groups.map(({ from }) => ({
           ok: true as const,
-          events: log
+          events: es.events
             .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
             .slice(0, PAGE_SIZE),
         }));
-        return { type: 'searched', items, afterUuid: 'u1', fence: es.fence };
+        return { type: 'searched', items, afterUuid: es.uuid, fence: fence() };
       }),
     deliver: (work) =>
       guard(async () => ({
@@ -170,20 +159,20 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     key: (id: string): KeyRecord | undefined => latest().keys.get(id),
     phase: () => latest().phase,
     setOwned: (ids: string[]) => (owned = new Set(ids)),
-    publish: (count = 1) => {
-      for (let i = 0; i < count; i++) {
-        const seqNo = ++es.checkpoint;
-        log.push({
-          seqNo,
-          topic: 'orders',
-          publisher: 'p',
-          id: `e${seqNo}`,
-          acceptedAt: 'at',
-          serializedData: '{}',
-        });
-      }
+    /** Publishes `count` events accepted `age` ms ago. */
+    publish: (count = 1, age = 0) => {
+      append(es, count, new Date(WALL + time.now() - age).toISOString());
       wake.wake();
     },
+    /** One pass of the real retention cleanup against the same store. */
+    cleanup: () =>
+      runCleanup({
+        client,
+        logger,
+        clock: { monotonic: time.now, wall: () => WALL + time.now(), random: () => 0.5 },
+        retention: RETENTION,
+        budget: timings.cleanupBudget,
+      }),
     wake: () => wake.wake(),
     stop: async () => {
       stop.abort();
@@ -261,9 +250,12 @@ describe('node simulation', () => {
 
   it('calls onHistoryLost, logs, then writes the cursor at the fence, and continues after it', async () => {
     const sim = await start();
-    sim.publish(4); // 5..8
-    sim.es.fence = 6;
-    sim.wake();
+    sim.publish(2, RETENTION + DAY); // 5, 6: older than retention
+    sim.publish(2); // 7, 8
+    // Cleanup fences and deletes the expired events before this node has read them.
+    expect(await sim.cleanup()).toEqual({ deleted: 2, stopped: 'done' });
+    expect(sim.es.fences.get('u1')).toBe(6);
+    expect(sim.es.events.map(({ id }) => id)).toEqual(['e7', 'e8']);
     await sim.time.advance(2 * timings.minCycleInterval);
     const order = sim.trace.filter((l) => !l.startsWith(`${N} `) && l.includes(C));
     expect(order.slice(0, 3)).toEqual([
