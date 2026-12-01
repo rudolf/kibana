@@ -142,13 +142,25 @@ describe('durable pubsub history loss', () => {
 
   it('stops a consumer whose position belongs to another events index', async () => {
     await stoppedConsumer((id) =>
-      client.update({ index: STATE_INDEX, id, doc: { index_uuid: 'other' }, refresh: true })
+      client.update({
+        index: STATE_INDEX,
+        id,
+        doc: { index_uuid: 'other' },
+        refresh: true,
+        retry_on_conflict: 3,
+      })
     );
   });
 
   it('stops a consumer whose position stays above the checkpoint (no rewind)', async () => {
     await stoppedConsumer((id) =>
-      client.update({ index: STATE_INDEX, id, doc: { seq_no: 50 }, refresh: true })
+      client.update({
+        index: STATE_INDEX,
+        id,
+        doc: { seq_no: 50 },
+        refresh: true,
+        retry_on_conflict: 3,
+      })
     );
     const doc = await client.get<{ seq_no: number }>({
       index: STATE_INDEX,
