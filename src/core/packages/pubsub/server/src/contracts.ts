@@ -50,15 +50,97 @@ export interface PubSubEventInit<TData> {
 export interface PubSubEvent<TData> extends PubSubEventInit<TData> {
   readonly topic: string;
   readonly acceptedAt: string;
+  /** Id of the plugin that published the event, set by Core. Part of the durable dedup key. */
+  readonly publisher: string;
 }
 
 /**
- * Handles one event for one consumer. A rejection is logged and the event is dropped for that consumer.
- * Handlers run with the consumer's own identity; the publisher's request is not forwarded.
+ * Second handler argument.
  *
  * @public
  */
-export type PubSubHandler<TData> = (event: PubSubEvent<TData>) => void | Promise<void>;
+export interface PubSubHandlerContext {
+  /** Aborted when the handler times out (durable topics) or Kibana stops. */
+  readonly signal: AbortSignal;
+  /** 1 on the first delivery of this event to this consumer. Best effort across nodes. */
+  readonly attempt: number;
+}
+
+/**
+ * Handles one event for one consumer. Handlers run with the consumer's own identity; the
+ * publisher's request is not forwarded.
+ *
+ * - Non-durable topics: a rejection is logged and the event is dropped for that consumer.
+ * - Durable topics: handlers must be cheap side effects (update a document, schedule a task,
+ *   notify a stream); start long work elsewhere and return. A rejection (or a 5s timeout) is
+ *   retried at the head of the consumer's log with backoff; later events wait, so an event the
+ *   handler can never process stalls it (on every node, for `scope: 'node'`) until retention
+ *   passes it. A slow handler delays other consumers on its node by at most the timeout per
+ *   delivery round; a failing or hung one blocks only its own consumer. Delivery is at least
+ *   once, so handlers must be idempotent and tolerate an older event arriving after a newer one
+ *   was handled again.
+ *
+ * @public
+ */
+export type PubSubHandler<TData> = (
+  event: PubSubEvent<TData>,
+  context: PubSubHandlerContext
+) => void | Promise<void>;
+
+/**
+ * Where each event of a durable topic is handled at least once, in publish order.
+ *
+ * - `cluster`: once in the cluster, on (usually) one Kibana node with the background tasks role.
+ * - `node`: once on every Kibana node that has the subscription, UI nodes included. Each node keeps
+ *   its own position: a restart that keeps `path.data` (same `kibana.uuid`) resumes and replays what
+ *   it missed; a new `kibana.uuid` starts at the newest event, and so does a node that was away
+ *   longer than the retention period (its position is collected).
+ *
+ * Both scopes save positions, retry at the head and call `onHistoryLost`. A new position starts at
+ * the newest event. Events reach subscribers through Elasticsearch, including on the publishing
+ * node, typically 1–2 seconds after `publish` resolves.
+ *
+ * @public
+ */
+export type PubSubScope = 'cluster' | 'node';
+
+/**
+ * Events a durable consumer will not receive: retention deleted `fromSeqNo..toSeqNo` before the
+ * consumer handled them. Losing or replacing the pub/sub indices is not reported here: the
+ * consumer stops with an error and an operator restores the indices.
+ *
+ * @public
+ */
+export interface PubSubHistoryLost {
+  readonly reason: 'retention';
+  readonly fromSeqNo: number;
+  readonly toSeqNo: number;
+}
+
+/**
+ * Called before a durable consumer moves past events it cannot receive. Awaited and retried like a
+ * handler. Start any long resync from here (for example by scheduling a task) and return.
+ *
+ * @public
+ */
+export type PubSubHistoryLostHandler = (
+  lost: PubSubHistoryLost,
+  context: { readonly signal: AbortSignal }
+) => void | Promise<void>;
+
+/**
+ * Options for {@link PubSubSetup.registerTopic}.
+ *
+ * @public
+ */
+export interface PubSubTopicOptions {
+  /**
+   * Store events in Elasticsearch so subscriptions receive them at least once on any node; every
+   * subscription must then set `scope`. Requires `pubsub.durable.enabled`; otherwise publishing on
+   * the topic rejects.
+   */
+  readonly durable?: boolean;
+}
 
 /**
  * What `publish` resolves with. `acceptedAt` is the bus clock at accept time.
@@ -79,6 +161,10 @@ export interface PubSubSubscription<TData> {
   /** Name of this consumer within the plugin. Core scopes it so another plugin cannot take it. */
   readonly consumer: string;
   readonly handler: PubSubHandler<TData>;
+  /** Required on durable topics, rejected on other topics (checked at start). */
+  readonly scope?: PubSubScope;
+  /** Durable topics only. */
+  readonly onHistoryLost?: PubSubHistoryLostHandler;
 }
 
 /**
@@ -92,12 +178,13 @@ export interface PubSubSetup {
    * Registers a topic during plugin setup.
    * Topic names are unique across Kibana; a second registration of the same name throws.
    */
-  registerTopic<TData>(topic: Topic<TData>): void;
+  registerTopic<TData>(topic: Topic<TData>, options?: PubSubTopicOptions): void;
 
   /**
    * Subscribes during plugin setup.
-   * Events published on the topic are queued for the consumer; delivery is best effort,
-   * see {@link PubSubStart.publish} for the drop conditions.
+   * On a non-durable topic, events published on this node are queued for the consumer; delivery is
+   * best effort, see {@link PubSubStart.publish} for the drop conditions. On a durable topic, see
+   * {@link PubSubScope}.
    */
   subscribe<TData>(topic: Topic<TData>, subscription: PubSubSubscription<NoInfer<TData>>): void;
 }
@@ -116,6 +203,12 @@ export interface PubSubStart {
    * is logged once, then again with the drop count when the queue drains. Events still queued when
    * Kibana stops are discarded, and a publish after stop resolves without queueing the event
    * (logged at debug). Consumers on other nodes never see the event.
+   *
+   * On a durable topic the promise resolves once the event is stored in Elasticsearch; consumers
+   * then receive it according to their {@link PubSubScope}, none of them through a local queue.
+   * Publishing the same `id` again from the same plugin with equal data resolves
+   * with the original `acceptedAt`; different data rejects. A rejection does not prove the event
+   * was not stored: retry with the same id.
    */
   publish<TData>(
     topic: Topic<TData>,

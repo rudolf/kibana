@@ -1,0 +1,326 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+import { run, type Step } from '@kbn/core-base-server-internal';
+import { loggerMock } from '@kbn/logging-mocks';
+import { runCleanup } from './cleanup';
+import { PAGE_SIZE } from './constants';
+import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
+import { withFacts } from './loop_actions';
+import { loopMachine, type LoopActions } from './loop_machine';
+import type { KeyRecord, LoopEvent, LoopState } from './loop_model';
+import { duePositions, initialRecord, readableIds } from './loop_rules';
+import { C, config, N, timings } from './loop_test_helpers';
+import { scheduler } from './scheduler_test_helpers';
+import { append, scriptedStore } from './scripted_store.mock';
+import { WakeSignal } from './wake_signal';
+
+const WALL = Date.parse('2026-01-10T00:00:00Z');
+const DAY = 24 * 3600_000;
+const RETENTION = 7 * DAY;
+
+/**
+ * A whole node on virtual time: the real consumption machine, DELIVER, wake signal, rules and
+ * retention cleanup, with ES scripted in memory (log, cursors, fence, checkpoint, injected search
+ * failures).
+ */
+const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
+  const time = scheduler();
+  const trace: string[] = [];
+  const { store, client } = scriptedStore((write) => {
+    if (write.type === 'cursor') trace.push(`write ${write.id}@${write.seqNo}`);
+  });
+  store.cursors.set(C, 4).set(N, 4);
+  const es = Object.assign(store, { failSearches: 0 });
+  const fence = () => es.fences.get(es.uuid) ?? -1;
+  let owned: ReadonlySet<string> = new Set([C]);
+  const handlers = new Map<string, DeliveryHandler>();
+  const stop = new AbortController();
+  const abandon = new AbortController();
+  const wake = new WakeSignal();
+  const hung = new Map<string, boolean>();
+  const logger = loggerMock.create();
+  logger.error.mockImplementation((message) => void trace.push(`log ${String(message)}`));
+
+  const spec = (key: string, scope: 'cluster' | 'node'): KeySpec => ({
+    key,
+    scope,
+    topic: 'orders',
+    consumer: key,
+    handler: (event, context) => handlers.get(key)?.(event, context),
+    onHistoryLost: async () => void trace.push(`hook ${key}`),
+  });
+  const specs = new Map([
+    [C, spec(C, 'cluster')],
+    [N, spec(N, 'node')],
+  ]);
+  const guard = withFacts(stop.signal, () => 0.5);
+  const actions: LoopActions = {
+    wait: (pause, idle) =>
+      guard(async () => {
+        await time.sleep(pause, stop.signal);
+        if (idle > 0) await wake.wait(idle, time.sleep, stop.signal);
+        return { type: 'woken' };
+      }),
+    read: (keys) =>
+      guard(async () => {
+        const settled = new Set([...hung].flatMap(([id, done]) => (done ? [id] : [])));
+        const at = time.now();
+        const ids = readableIds(keys, config, owned, settled, at);
+        if (ids.length === 0) return { type: 'read', owned, settled, at };
+        const cursors = new Map(
+          ids.map((id) => [
+            id,
+            { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
+          ])
+        );
+        const reads = { checkpoint: es.checkpoint, uuid: es.uuid, cursors, fence: fence() };
+        return { type: 'read', owned, settled, at, reads };
+      }),
+    search: ({ checkpoint }, groups) =>
+      guard(async () => {
+        if (es.failSearches > 0) {
+          es.failSearches -= 1;
+          throw new Error('search failed');
+        }
+        const items = groups.map(({ from }) => ({
+          ok: true as const,
+          events: es.events
+            .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
+            .slice(0, PAGE_SIZE),
+        }));
+        return { type: 'searched', items, afterUuid: es.uuid, fence: fence() };
+      }),
+    deliver: (work) =>
+      guard(async () => ({
+        type: 'delivered',
+        ...(await deliver(
+          {
+            client,
+            logger,
+            specs,
+            maxConcurrentHandlers,
+            handlerTimeout: timings.handlerTimeout,
+            deadline: timings.drainBudget,
+            now: time.now,
+            sleep: time.sleep,
+            runs: (id) => id === N || owned.has(id),
+            stop: stop.signal,
+            abandon: abandon.signal,
+            onHung: (id, settled) => {
+              hung.set(id, false);
+              void settled.then(() => {
+                hung.set(id, true);
+                wake.wake();
+              });
+            },
+          },
+          work
+        )),
+      })),
+    commit: (keys, final) =>
+      guard(async () => {
+        const due = duePositions(keys, config, owned, time.now(), final);
+        for (const { id, seqNo } of due) {
+          es.cursors.set(id, Math.max(es.cursors.get(id) ?? -1, seqNo));
+          trace.push(`commit ${id}@${seqNo} at ${time.now()}`);
+        }
+        return { type: 'committed', stored: due.map(({ id, seqNo }) => ({ id, seqNo })), owned };
+      }),
+  };
+
+  const keys = new Map([
+    [C, initialRecord(0)],
+    [N, initialRecord(0)],
+  ]);
+  const steps: Array<Step<LoopState, LoopEvent | { type: 'initial' }>> = [];
+  const done = (async () => {
+    for await (const step of run(loopMachine(actions, config, keys), time)) {
+      steps.push(step);
+      for (const id of hung.keys()) {
+        if (step.state.keys.get(id)?.status.type !== 'HUNG') hung.delete(id);
+      }
+    }
+  })();
+  const latest = () => steps[steps.length - 1].state;
+  return {
+    time,
+    trace,
+    es,
+    handlers,
+    logger,
+    steps,
+    key: (id: string): KeyRecord | undefined => latest().keys.get(id),
+    phase: () => latest().phase,
+    setOwned: (ids: string[]) => (owned = new Set(ids)),
+    /** Publishes `count` events accepted `age` ms ago. */
+    publish: (count = 1, age = 0) => {
+      append(es, count, new Date(WALL + time.now() - age).toISOString());
+      wake.wake();
+    },
+    /** One pass of the real retention cleanup against the same store. */
+    cleanup: () =>
+      runCleanup({
+        client,
+        logger,
+        clock: { monotonic: time.now, wall: () => WALL + time.now(), random: () => 0.5 },
+        retention: RETENTION,
+        budget: timings.cleanupBudget,
+      }),
+    wake: () => wake.wake(),
+    stop: async () => {
+      stop.abort();
+      void time.sleep(timings.shutdownGrace).then(() => abandon.abort());
+      await time.run(done);
+    },
+  };
+};
+
+/** A handler recording `<key> <event>#<attempt> at <time>`, taking `ms` of virtual time. */
+const recording =
+  (sim: ReturnType<typeof simulate>, key: string, ms = 0): DeliveryHandler =>
+  async (event, { attempt }) => {
+    sim.trace.push(`${key} ${event.id}#${attempt} at ${sim.time.now()}`);
+    if (ms > 0) await sim.time.sleep(ms);
+  };
+
+const handled = (trace: readonly string[], key: string) =>
+  trace.filter((line) => line.startsWith(`${key} `));
+
+describe('node simulation', () => {
+  /** Starts at checkpoint 4 with both cursors there. */
+  const start = async (options?: { maxConcurrentHandlers?: number }) => {
+    const sim = simulate(options);
+    sim.es.checkpoint = 4;
+    sim.handlers.set(C, recording(sim, C));
+    sim.handlers.set(N, recording(sim, N));
+    await sim.time.advance(0);
+    return sim;
+  };
+
+  it('commits a burst for cluster scope right after DELIVER, node scope lazily', async () => {
+    const sim = await start();
+    sim.publish(3);
+    await sim.time.advance(timings.minCycleInterval + 100);
+    expect(handled(sim.trace, C)).toHaveLength(3);
+    expect(sim.es.cursors.get(C)).toBe(7);
+    expect(sim.es.cursors.get(N)).toBe(4);
+    // The commit is the step right after DELIVER, at the same virtual time.
+    const deliverAt = sim.trace.find((l) => l.startsWith(`${C} e7`))?.split(' at ')[1];
+    expect(sim.trace).toContain(`commit ${C}@7 at ${deliverAt}`);
+    await sim.time.advance(timings.lazyPersistInterval);
+    expect(sim.es.cursors.get(N)).toBe(7);
+    await sim.stop();
+  });
+
+  it('frees the slot of a timed-out handler; the key stays HUNG until it settles, then retries the head', async () => {
+    const sim = await start({ maxConcurrentHandlers: 1 });
+    let release: () => void = () => {};
+    sim.handlers.set(C, (event, { attempt }) => {
+      sim.trace.push(`${C} ${event.id}#${attempt} at ${sim.time.now()}`);
+      if (event.id === 'e5' && attempt === 1)
+        return new Promise<void>((resolve) => (release = resolve)); // ignores abort
+    });
+    sim.publish();
+    await sim.time.advance(timings.handlerTimeout + 2 * timings.minCycleInterval);
+    expect(sim.key(C)?.status).toMatchObject({ type: 'HUNG' });
+    // Option A: N waited for C's timeout (one handlerTimeout of head-of-line delay), not longer.
+    expect(handled(sim.trace, N)).toEqual([
+      `${N} e5#1 at ${timings.minCycleInterval * 2 + timings.handlerTimeout}`,
+    ]);
+    sim.publish();
+    await sim.time.advance(timings.retryCap);
+    expect(handled(sim.trace, C)).toEqual([expect.stringMatching(/e5#1 at 1000$/)]);
+    expect(handled(sim.trace, N)).toHaveLength(2);
+    release();
+    await sim.time.advance(timings.retryCap + timings.minCycleInterval);
+    expect(handled(sim.trace, C).slice(1)).toEqual([
+      expect.stringMatching(/e5#2/),
+      expect.stringMatching(/e6#1/),
+    ]);
+    expect(sim.es.cursors.get(C)).toBe(6);
+    await sim.stop();
+  });
+
+  it('calls onHistoryLost, logs, then writes the cursor at the fence, and continues after it', async () => {
+    const sim = await start();
+    sim.publish(2, RETENTION + DAY); // 5, 6: older than retention
+    sim.publish(2); // 7, 8
+    // Cleanup fences and deletes the expired events before this node has read them.
+    expect(await sim.cleanup()).toEqual({ deleted: 2, stopped: 'done' });
+    expect(sim.es.fences.get('u1')).toBe(6);
+    expect(sim.es.events.map(({ id }) => id)).toEqual(['e7', 'e8']);
+    await sim.time.advance(2 * timings.minCycleInterval);
+    const order = sim.trace.filter((l) => !l.startsWith(`${N} `) && l.includes(C));
+    expect(order.slice(0, 3)).toEqual([
+      `hook ${C}`,
+      expect.stringMatching(/^log .*lost events 5..6 to retention/),
+      `write ${C}@6`,
+    ]);
+    expect(handled(sim.trace, C).map((l) => l.split(' ')[1])).toEqual(['e7#1', 'e8#1']);
+    await sim.stop();
+  });
+
+  it('at shutdown starts nothing new, keeps completions during the grace, then flushes', async () => {
+    const sim = await start();
+    sim.handlers.set(C, recording(sim, C, 1_000));
+    sim.handlers.set(N, recording(sim, N, 1_000));
+    sim.publish(3);
+    await sim.time.advance(timings.minCycleInterval + 500); // mid-way through e5
+    await sim.stop();
+    expect(handled(sim.trace, C)).toHaveLength(1);
+    expect(sim.es.cursors.get(C)).toBe(5);
+    expect(sim.es.cursors.get(N)).toBe(5); // node scope flushed too
+    expect(sim.phase()).toBe('DONE');
+  });
+
+  it('drops an advance while not owned, even during backoff, and resumes from the cursor', async () => {
+    const sim = await start();
+    let fail = true;
+    sim.handlers.set(C, (event, { attempt }) => {
+      sim.trace.push(`${C} ${event.id}#${attempt}`);
+      if (event.id === 'e6' && fail) throw new Error('boom');
+    });
+    sim.publish(2); // e5 handled, e6 fails
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.key(C)).toMatchObject({ status: { type: 'BACKOFF' }, scan: { position: 5 } });
+    expect(sim.es.cursors.get(C)).toBe(5); // successful prefix committed eagerly
+    sim.setOwned([]);
+    sim.wake();
+    await sim.time.advance(timings.minCycleInterval * 2);
+    expect(sim.key(C)?.scan).toBeUndefined();
+    // Another node handles e6 meanwhile.
+    sim.es.cursors.set(C, 6);
+    fail = false;
+    sim.setOwned([C]);
+    await sim.time.advance(timings.retryCap);
+    expect(handled(sim.trace, C)).toEqual([`${C} e5#1`, `${C} e6#1`]);
+    expect(sim.key(C)).toMatchObject({ status: { type: 'READY' }, scan: { position: 6 } });
+    await sim.stop();
+  });
+
+  it('clears AHEAD when the cursor is back under the checkpoint, even if the search then fails', async () => {
+    const sim = await start();
+    sim.es.cursors.set(C, 7); // a failover reports a lower checkpoint (4)
+    sim.wake();
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.key(C)?.status).toEqual({ type: 'AHEAD', since: expect.any(Number) });
+    sim.es.failSearches = 1;
+    sim.publish(4); // checkpoint 8 > 7
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.key(C)?.status).toEqual({ type: 'READY' });
+    // A second brief dip long after the first is a new grace period, not a stop.
+    await sim.time.advance(timings.failoverGrace * 2);
+    sim.es.cursors.set(C, 20);
+    sim.wake();
+    await sim.time.advance(timings.minCycleInterval * 2);
+    expect(sim.key(C)?.status).toMatchObject({ type: 'AHEAD' });
+    await sim.stop();
+  });
+});

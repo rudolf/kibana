@@ -13,9 +13,14 @@ export type { Topic } from './src/topic';
 export type {
   PubSubEvent,
   PubSubHandler,
+  PubSubHandlerContext,
+  PubSubHistoryLost,
+  PubSubHistoryLostHandler,
+  PubSubTopicOptions,
   PubSubSetup,
   PubSubStart,
   PubSubPublishResult,
+  PubSubScope,
   PubSubSubscription,
   PubSubEventInit,
 } from './src/contracts';
