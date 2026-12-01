@@ -173,6 +173,26 @@ describe('durable pubsub history loss', () => {
     await stoppedConsumer((id) => client.delete({ index: STATE_INDEX, id, refresh: true }));
   });
 
+  it('lets nodes that start together create the storage once, on first use', async () => {
+    const log: Delivery[] = [];
+    const started = ['a', 'b', 'c', 'd'].map((name) =>
+      createNode({ name, client, subscriptions: [recordingSubscription(name, 'test.c', log)] })
+    );
+    nodes.push(...started);
+    expect(await Promise.all(started.map((n) => n.runtime.start()))).toEqual(
+      started.map(() => true)
+    );
+    started.forEach((n) => expect(n.logger.error).not.toHaveBeenCalled());
+    const { [`${EVENTS_INDEX}-1`]: events, ...others } = await client.indices.get({
+      index: `${EVENTS_INDEX}*`,
+      expand_wildcards: 'all',
+    });
+    expect(Object.keys(events.aliases ?? {})).toEqual([EVENTS_INDEX]);
+    expect(others).toEqual({});
+    await publish(started[0], 'e0');
+    await waitFor(() => idsOf(log, 'test.c').includes('e0'));
+  });
+
   it.each([
     ['events', EVENTS_INDEX],
     ['state', STATE_INDEX],
