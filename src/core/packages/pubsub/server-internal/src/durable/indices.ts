@@ -166,14 +166,21 @@ export const retryableOutcome = (error: unknown): { type: 'retryable'; error: st
 const POLL_INTERVAL = 1_000;
 const READY_TIMEOUT = '10s';
 
-/** Whether both indices have an active primary, waiting up to `READY_TIMEOUT` for it. */
+/**
+ * Whether both indices have an active primary, waiting up to `READY_TIMEOUT` for it. Health status
+ * cannot tell: a just-created index is yellow, not red, while its primary is still unassigned.
+ */
 const waitUntilReadable = async (client: ElasticsearchClient): Promise<boolean> => {
-  const health = await client.cluster.health(
-    { index: [EVENTS_INDEX, STATE_INDEX], wait_for_status: 'yellow', timeout: READY_TIMEOUT },
-    // A timeout answers 408 with a body; it is an outcome here, not an error.
-    { ignore: [408] }
+  const healths = await Promise.all(
+    [EVENTS_INDEX, STATE_INDEX].map((index) =>
+      client.cluster.health(
+        { index, wait_for_active_shards: 1, timeout: READY_TIMEOUT },
+        // A timeout answers 408 with a body; it is an outcome here, not an error.
+        { ignore: [408] }
+      )
+    )
   );
-  return !health.timed_out;
+  return healths.every(({ timed_out: timedOut }) => !timedOut);
 };
 
 export interface EnsureStorageOptions {

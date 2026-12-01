@@ -182,7 +182,8 @@ describe('durable pubsub history loss', () => {
     expect(await Promise.all(started.map((n) => n.runtime.start()))).toEqual(
       started.map(() => true)
     );
-    started.forEach((n) => expect(n.logger.error).not.toHaveBeenCalled());
+    // Each node waited for the indices to be readable: none failed on them and had to retry.
+    expect(started.flatMap(problems)).toEqual([]);
     const { [`${EVENTS_INDEX}-1`]: events, ...others } = await client.indices.get({
       index: `${EVENTS_INDEX}*`,
       expand_wildcards: 'all',

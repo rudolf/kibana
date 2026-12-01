@@ -39,7 +39,13 @@ describe('ensureStorage', () => {
   /** Elasticsearch scripted in memory: which aliases exist, and what creating one does. */
   const setup = (existing: string[] = []) => {
     const client = elasticsearchClientMock.createElasticsearchClient();
-    const es = { aliases: new Set(existing), indices: new Set<string>(), shards: 1, yellow: true };
+    const es = {
+      aliases: new Set(existing),
+      indices: new Set<string>(),
+      shards: 1,
+      /** Indices whose primary is not active. */
+      unreadable: new Set<string>(),
+    };
     client.indices.existsAlias.mockImplementation((async ({ name }: { name: string }) =>
       es.aliases.has(name)) as never);
     client.indices.exists.mockImplementation((async ({ index }: { index: string }) =>
@@ -50,7 +56,9 @@ describe('ensureStorage', () => {
       es.aliases.add(alias);
       return { acknowledged: true };
     }) as never);
-    client.cluster.health.mockImplementation((async () => ({ timed_out: !es.yellow })) as never);
+    client.cluster.health.mockImplementation((async ({ index }: { index: string }) => ({
+      timed_out: es.unreadable.has(index),
+    })) as never);
     client.indices.getSettings.mockImplementation((async () => ({
       [`${EVENTS}-1`]: {
         settings: { 'index.uuid': 'u1', 'index.number_of_shards': String(es.shards) },
@@ -68,9 +76,12 @@ describe('ensureStorage', () => {
     expect(client.indices.create).toHaveBeenCalledWith(
       expect.objectContaining({ index: `${EVENTS}-1`, aliases: { [EVENTS]: { is_hidden: true } } })
     );
-    expect(client.cluster.health).toHaveBeenCalledWith(
-      { index: [EVENTS, STATE], wait_for_status: 'yellow', timeout: '10s' },
-      { ignore: [408] }
+    // An active shard per index, not a status: a new index is yellow before its primary starts.
+    expect(client.cluster.health.mock.calls).toEqual(
+      [EVENTS, STATE].map((index) => [
+        { index, wait_for_active_shards: 1, timeout: '10s' },
+        { ignore: [408] },
+      ])
     );
     expect(client.cluster.health.mock.invocationCallOrder[0]).toBeGreaterThan(
       client.indices.create.mock.invocationCallOrder[1]
@@ -82,7 +93,7 @@ describe('ensureStorage', () => {
     expect(await ensure()).toEqual({ type: 'ready', uuid: 'u1' });
     expect(await ensure()).toEqual({ type: 'ready', uuid: 'u1' });
     expect(client.indices.create).not.toHaveBeenCalled();
-    expect(client.cluster.health).toHaveBeenCalledTimes(2);
+    expect(client.cluster.health).toHaveBeenCalledTimes(4);
   });
 
   it('treats a concurrent creator as success', async () => {
@@ -144,9 +155,9 @@ describe('ensureStorage', () => {
     expect(client.indices.create).toHaveBeenCalledTimes(2);
   });
 
-  it('is retryable while the indices are not readable yet', async () => {
+  it.each([EVENTS, STATE])('is retryable while %s has no active primary yet', async (index) => {
     const { es, ensure } = setup([EVENTS, STATE]);
-    es.yellow = false;
+    es.unreadable.add(index);
     expect(await ensure()).toEqual({
       type: 'retryable',
       error: 'pubsub indices are not readable after 10s',
