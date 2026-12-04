@@ -28,7 +28,14 @@ import { loopActions } from './loop_actions';
 import { loopMachine } from './loop_machine';
 import type { KeyInfo, Keys, LoopEvent } from './loop_model';
 import { initialRecord } from './loop_rules';
-import { initialMembership, leave, membershipMachine, membershipRound, owns } from './membership';
+import {
+  initialMembership,
+  leave,
+  membershipActions,
+  membershipMachine,
+  owns,
+  type NodeDocVersion,
+} from './membership';
 import { pollDelay, repeat } from './repeat';
 import { startupAction, startupMachine, type StartupState } from './startup';
 import { touchCursors } from './state_store';
@@ -80,6 +87,9 @@ export class DurableRuntime {
   /** Overlap signals seen on this node (see `ReplaySignal`). */
   private replays = 0;
   private membership = initialMembership;
+  /** Version of this node's last acknowledged heartbeat. */
+  private nodeDoc: NodeDocVersion | undefined;
+  private membershipRun: Promise<void> = Promise.resolve();
   private keys: Keys = new Map();
   private loop: Promise<void> = Promise.resolve();
 
@@ -144,7 +154,9 @@ export class DurableRuntime {
     this.stopping.abort();
     void sleep(timings.shutdownGrace).then(() => this.abandon.abort());
     await this.loop;
-    await leave(client, kibanaUuid, this.membership.written).catch(() => {});
+    // The membership machine has ended (no heartbeat is in flight) before the doc is deleted.
+    await this.membershipRun;
+    await leave(client, kibanaUuid, this.nodeDoc).catch(() => {});
   }
 
   private startBackground(): void {
@@ -154,19 +166,21 @@ export class DurableRuntime {
     const warn = (what: string) => (error: unknown) =>
       logger.warn(`Pubsub ${what} failed: ${errorMessage(error)}`);
     if (backgroundTasks) {
-      const round = membershipRound({
+      const actions = membershipActions({
         client,
         kibanaUuid,
         kibanaVersion,
         advertised: () => this.advertisedKeys(),
         now: () => clock.monotonic(),
         wall: () => clock.wall(),
+        onAck: (version) => (this.nodeDoc = version),
       });
-      void this.drive('membership', membershipMachine(round, { kibanaUuid, timings }), (step) => {
-        this.membership = step.state;
-        if (step.event.type !== 'round') return;
-        if (step.event.heartbeatError) warn('heartbeat')(step.event.heartbeatError);
-        if (step.event.viewError) warn('membership read')(step.event.viewError);
+      const machine = membershipMachine(actions, { kibanaUuid, timings });
+      this.membershipRun = this.drive('membership', machine, ({ state, event }) => {
+        // Each step's state is visible to `owns` at once: a view before its heartbeat is sent.
+        this.membership = state;
+        if (event.type === 'initial') return;
+        if (event.error) warn(event.type === 'view' ? 'membership read' : 'heartbeat')(event.error);
         this.wake.wake();
       });
       const delay = () => timings.cleanupInterval;

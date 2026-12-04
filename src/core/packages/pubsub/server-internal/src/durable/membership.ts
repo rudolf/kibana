@@ -10,14 +10,16 @@
 import { createHash } from 'crypto';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Action, StateActionMachine, Step } from '@kbn/core-base-server-internal';
-import { errorMessage, STATE_INDEX, type DurableTimings } from './constants';
+import { errorMessage, joinWait, STATE_INDEX, type DurableTimings } from './constants';
 import { nodeId } from './state_store';
 import { statusCode } from './indices';
 
 /**
- * Membership (§4) as its own state-action machine (its cadence is the liveness assumption): each
- * step reads the view, then heartbeats, then waits one interval. Ownership is a pure function of
- * the state. A node advertises no keys before its first complete view, so peers keep them.
+ * Membership (§4) as its own state-action machine (its cadence is the liveness assumption), with
+ * the steps of `Handoff.tla`: VIEW reads the view, HEARTBEAT writes this node's doc, and the
+ * driver then waits one interval. A view is applied before the heartbeat is sent, so the
+ * consumption machine never acts on a view older than the one this node has read. Ownership is
+ * a pure function of the state. A node advertises no keys before its first complete view.
  */
 export interface Peer {
   readonly seqNo: number;
@@ -27,15 +29,15 @@ export interface Peer {
 }
 
 export interface MembershipState {
+  /** The step to take next (`Handoff.tla`: mphase WAIT, BEAT). */
+  readonly phase: 'VIEW' | 'HEARTBEAT';
   /** When the last heartbeat was acknowledged. */
-  readonly lastAck?: number;
+  readonly lastAckAt?: number;
   /** First acknowledged heartbeat advertising keys since (re)gaining liveness: the join time. */
-  readonly firstAck?: number;
+  readonly joinAckAt?: number;
   /** Last successful, complete view read; peers age only up to it. */
-  readonly viewAt?: number;
+  readonly viewReadAt?: number;
   readonly peers: ReadonlyMap<string, Peer>;
-  /** Version of the last acknowledged heartbeat, for a conditional leave. */
-  readonly written?: { readonly seqNo: number; readonly primaryTerm: number };
 }
 
 export interface ViewDoc {
@@ -45,32 +47,28 @@ export interface ViewDoc {
   readonly lastSeen: string;
 }
 
-export interface MembershipRound {
-  readonly view:
-    | {
-        readonly ok: true;
-        readonly at: number;
-        readonly wall: number;
-        readonly docs: readonly ViewDoc[];
-      }
-    | { readonly ok: false; readonly error: string };
-  readonly heartbeat:
-    | {
-        readonly ok: true;
-        /** Monotonic time of the acknowledgement. */
-        readonly at: number;
-        /** The heartbeat carried keys (a view had been read). */
-        readonly advertised: boolean;
-        readonly seqNo?: number;
-        readonly primaryTerm?: number;
-      }
-    | { readonly ok: false; readonly error: string };
-}
+/** What a step found, timestamped at its own boundary. */
+export type MembershipResult =
+  | {
+      readonly type: 'view';
+      readonly ok: true;
+      readonly at: number;
+      readonly wall: number;
+      readonly docs: readonly ViewDoc[];
+    }
+  | {
+      readonly type: 'heartbeat';
+      readonly ok: true;
+      /** Monotonic time of the acknowledgement. */
+      readonly at: number;
+      /** The heartbeat carried keys (a view had been read). */
+      readonly advertised: boolean;
+    }
+  | { readonly type: 'view' | 'heartbeat'; readonly ok: false; readonly error: string };
 
 export interface MembershipEvent {
-  readonly type: 'round';
-  readonly heartbeatError?: string;
-  readonly viewError?: string;
+  readonly type: 'view' | 'heartbeat';
+  readonly error?: string;
 }
 
 export interface MembershipConfig {
@@ -82,14 +80,15 @@ export interface MembershipConfig {
 export const rendezvousScore = (key: string, kibanaUuid: string): string =>
   createHash('sha256').update(`${key}\n${kibanaUuid}`).digest('hex');
 
-export const initialMembership: MembershipState = { peers: new Map() };
+export const initialMembership: MembershipState = { phase: 'VIEW', peers: new Map() };
 
 const selfAlive = (state: MembershipState, now: number, timings: DurableTimings): boolean =>
-  state.lastAck !== undefined && now - state.lastAck <= timings.selfLivenessTimeout;
+  state.lastAckAt !== undefined && now - state.lastAckAt <= timings.selfLivenessTimeout;
 
 /**
- * Whether this node is the rendezvous owner of `key` at `now`: it must be alive, joined (one
- * interval past its first acknowledged heartbeat), have read a view, and advertise the key.
+ * Whether this node is the rendezvous owner of `key` at `now` (`Handoff.tla`: Owner): it must
+ * be alive, joined (the join wait past its join acknowledgement), have read a view, and
+ * advertise the key. Nodes never agree on this: it admits new work, it is not a lock.
  */
 export const owns = (
   state: MembershipState,
@@ -98,19 +97,19 @@ export const owns = (
   now: number,
   { kibanaUuid, timings }: MembershipConfig
 ): boolean => {
-  const { firstAck, viewAt } = state;
+  const { joinAckAt, viewReadAt } = state;
   if (
     !selfAlive(state, now, timings) ||
-    firstAck === undefined ||
-    now - firstAck < timings.heartbeatInterval ||
-    viewAt === undefined ||
+    joinAckAt === undefined ||
+    now - joinAckAt < joinWait(timings) ||
+    viewReadAt === undefined ||
     !advertised.includes(key)
   ) {
     return false;
   }
   const mine = rendezvousScore(key, kibanaUuid);
   for (const [id, peer] of state.peers) {
-    const alive = viewAt - peer.changedAt < timings.peerLivenessTimeout;
+    const alive = viewReadAt - peer.changedAt < timings.peerLivenessTimeout;
     if (alive && peer.keys.has(key) && rendezvousScore(key, id) > mine) {
       return false;
     }
@@ -138,52 +137,72 @@ const nextPeers = (
   return peers;
 };
 
+/**
+ * VIEW folds a view read (a failed one keeps the previous view) and goes to HEARTBEAT at once;
+ * HEARTBEAT folds the acknowledgement and waits one interval before the next VIEW.
+ */
 export const membershipModel = (
   config: MembershipConfig,
   state: MembershipState,
-  round: MembershipRound
+  result: MembershipResult
 ): Step<MembershipState, MembershipEvent> => {
-  let next: MembershipState = state;
-  const { heartbeat, view } = round;
-  if (view.ok) {
-    const peers = nextPeers(state.peers, view.docs, view.wall, view.at, config);
-    next = { ...next, viewAt: view.at, peers };
+  const error = result.ok ? undefined : result.error;
+  if (state.phase === 'VIEW' && result.type === 'view') {
+    const seen = result.ok
+      ? {
+          viewReadAt: result.at,
+          peers: nextPeers(state.peers, result.docs, result.wall, result.at, config),
+        }
+      : {};
+    return {
+      state: { ...state, ...seen, phase: 'HEARTBEAT' },
+      event: { type: 'view', error },
+      wait: 0,
+    };
   }
-  if (heartbeat.ok) {
-    const { at, advertised, seqNo, primaryTerm } = heartbeat;
-    // Regaining liveness is a re-join: wait one interval so peers' fresh heartbeats show up first.
-    const joined = selfAlive(state, at, config.timings) ? state.firstAck : undefined;
-    const firstAck = joined ?? (advertised ? at : undefined);
-    const written =
-      seqNo !== undefined && primaryTerm !== undefined ? { seqNo, primaryTerm } : undefined;
-    next = { ...next, lastAck: at, firstAck, written };
+  if (state.phase === 'HEARTBEAT' && result.type === 'heartbeat') {
+    let next: MembershipState = { ...state, phase: 'VIEW' };
+    if (result.ok) {
+      const { at, advertised } = result;
+      // Regaining liveness is a re-join: wait again so peers' fresh heartbeats show up first.
+      const joined = selfAlive(state, at, config.timings) ? state.joinAckAt : undefined;
+      const joinAckAt = joined ?? (advertised ? at : undefined);
+      next = { ...next, lastAckAt: at, joinAckAt };
+    }
+    const wait = config.timings.heartbeatInterval;
+    return { state: next, event: { type: 'heartbeat', error }, wait };
   }
-  return {
-    state: next,
-    event: {
-      type: 'round',
-      heartbeatError: heartbeat.ok ? undefined : heartbeat.error,
-      viewError: view.ok ? undefined : view.error,
-    },
-    wait: config.timings.heartbeatInterval,
-  };
+  throw new Error(`unexpected ${result.type} result in ${state.phase}`);
 };
 
-/** `round(hasView)` builds the step's action; a round that throws counts as failed. */
+export interface MembershipActions {
+  readonly viewRead: Action<MembershipResult>;
+  /** `hasView`: a view has been read, so the heartbeat may advertise keys. */
+  readonly heartbeat: (hasView: boolean) => Action<MembershipResult>;
+}
+
+/** An action that throws counts as that step having failed. */
 export const membershipMachine = (
-  round: (hasView: boolean) => Action<MembershipRound>,
+  actions: MembershipActions,
   config: MembershipConfig
-): StateActionMachine<MembershipState, MembershipRound, MembershipEvent> => ({
+): StateActionMachine<MembershipState, MembershipResult, MembershipEvent> => ({
   initialState: initialMembership,
-  next: (state) => round(state.viewAt !== undefined),
+  next: (state) =>
+    state.phase === 'VIEW' ? actions.viewRead : actions.heartbeat(state.viewReadAt !== undefined),
   model: (state, result) => {
-    const failed = { ok: false, error: result.ok ? '' : result.error.message } as const;
-    const value = result.ok ? result.value : { heartbeat: failed, view: failed };
-    return membershipModel(config, state, value);
+    const type = state.phase === 'VIEW' ? 'view' : 'heartbeat';
+    const failed = { type, ok: false, error: result.ok ? '' : result.error.message } as const;
+    return membershipModel(config, state, result.ok ? result.value : failed);
   },
 });
 
-export interface RoundDeps {
+/** Version of a heartbeat Elasticsearch acknowledged, for a conditional leave. */
+export interface NodeDocVersion {
+  readonly seqNo: number;
+  readonly primaryTerm: number;
+}
+
+export interface MembershipDeps {
   readonly client: ElasticsearchClient;
   readonly kibanaUuid: string;
   readonly kibanaVersion: string;
@@ -191,51 +210,69 @@ export interface RoundDeps {
   readonly advertised: () => readonly string[];
   readonly now: () => number;
   readonly wall: () => number;
+  /** Receives the version of every acknowledged heartbeat, also one whose step is dropped at stop. */
+  readonly onAck: (version: NodeDocVersion | undefined) => void;
 }
 
-/** One round: read the view, then heartbeat (with keys once a view was read). Never throws. */
-export const membershipRound =
-  ({ client, kibanaUuid, kibanaVersion, advertised, now, wall }: RoundDeps) =>
-  (hasView: boolean): Action<MembershipRound> =>
-  async () => {
-    let view: MembershipRound['view'];
+/**
+ * The Elasticsearch side of the machine: one search, one index write. Neither throws. The
+ * requests are aborted with the machine, so that no heartbeat is written after a stop.
+ */
+export const membershipActions = ({
+  client,
+  kibanaUuid,
+  kibanaVersion,
+  advertised,
+  now,
+  wall,
+  onAck,
+}: MembershipDeps): MembershipActions => ({
+  viewRead: async (signal) => {
     try {
-      const docs = await readView(client);
-      view = { ok: true, at: now(), wall: wall(), docs };
+      const docs = await readView(client, signal);
+      return { type: 'view', ok: true, at: now(), wall: wall(), docs };
     } catch (error) {
-      view = { ok: false, error: errorMessage(error) };
+      return { type: 'view', ok: false, error: errorMessage(error) };
     }
-    let heartbeat: MembershipRound['heartbeat'];
-    const keys = hasView || view.ok ? [...advertised()] : [];
+  },
+  heartbeat: (hasView) => async (signal) => {
+    const keys = hasView ? [...advertised()] : [];
     try {
-      const response = await client.index({
-        index: STATE_INDEX,
-        id: nodeId(kibanaUuid),
-        document: {
-          type: 'node',
-          keys,
-          last_seen: new Date(wall()).toISOString(),
-          kibana_version: kibanaVersion,
+      const response = await client.index(
+        {
+          index: STATE_INDEX,
+          id: nodeId(kibanaUuid),
+          document: {
+            type: 'node',
+            keys,
+            last_seen: new Date(wall()).toISOString(),
+            kibana_version: kibanaVersion,
+          },
+          require_alias: true,
         },
-        require_alias: true,
-      });
+        { signal }
+      );
       const { _seq_no: seqNo, _primary_term: primaryTerm } = response;
-      heartbeat = { ok: true, at: now(), advertised: keys.length > 0, seqNo, primaryTerm };
+      onAck(seqNo !== undefined && primaryTerm !== undefined ? { seqNo, primaryTerm } : undefined);
+      return { type: 'heartbeat', ok: true, at: now(), advertised: keys.length > 0 };
     } catch (error) {
-      heartbeat = { ok: false, error: errorMessage(error) };
+      return { type: 'heartbeat', ok: false, error: errorMessage(error) };
     }
-    return { view, heartbeat };
-  };
+  },
+});
 
-const readView = async (client: ElasticsearchClient): Promise<ViewDoc[]> => {
-  const response = await client.search<{ keys: string[]; last_seen: string }>({
-    index: STATE_INDEX,
-    query: { term: { type: 'node' } },
-    size: 10_000,
-    seq_no_primary_term: true,
-    track_total_hits: true,
-    _source: ['keys', 'last_seen'],
-  });
+const readView = async (client: ElasticsearchClient, signal?: AbortSignal): Promise<ViewDoc[]> => {
+  const response = await client.search<{ keys: string[]; last_seen: string }>(
+    {
+      index: STATE_INDEX,
+      query: { term: { type: 'node' } },
+      size: 10_000,
+      seq_no_primary_term: true,
+      track_total_hits: true,
+      _source: ['keys', 'last_seen'],
+    },
+    { signal }
+  );
   const { total, hits } = response.hits;
   const count = typeof total === 'number' ? total : total?.value ?? 0;
   // A partial view would age or drop peers that are alive.
@@ -256,11 +293,14 @@ const readView = async (client: ElasticsearchClient): Promise<ViewDoc[]> => {
   );
 };
 
-/** Deletes this node's doc, conditional on its last heartbeat (a restart may have rewritten it). */
+/**
+ * Deletes this node's doc, conditional on its last acknowledged heartbeat (a restart may have
+ * rewritten it). Call it only once the machine has ended: no heartbeat is in flight then.
+ */
 export const leave = async (
   client: ElasticsearchClient,
   kibanaUuid: string,
-  written: MembershipState['written']
+  written: NodeDocVersion | undefined
 ): Promise<void> => {
   if (!written) return;
   try {

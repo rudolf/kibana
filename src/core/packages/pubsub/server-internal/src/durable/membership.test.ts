@@ -9,16 +9,17 @@
 
 import { run, take, virtualClock } from '@kbn/core-base-server-internal';
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { DEFAULT_TIMINGS } from './constants';
+import { DEFAULT_TIMINGS, joinWait } from './constants';
 import {
   initialMembership,
+  membershipActions,
   membershipMachine,
   membershipModel,
-  membershipRound,
   owns,
   rendezvousScore,
-  type MembershipRound,
+  type MembershipResult,
   type MembershipState,
+  type NodeDocVersion,
   type ViewDoc,
 } from './membership';
 
@@ -26,19 +27,22 @@ const timings = DEFAULT_TIMINGS;
 const config = { kibanaUuid: 'me', timings };
 const WALL = Date.parse('2026-01-01T00:00:00Z');
 const HB = timings.heartbeatInterval;
+const J = joinWait(timings);
 
-/** A round at `at`: the view read, then the heartbeat (advertising keys unless 'bare'). */
+/** A round's two results: the view read, then the heartbeat (advertising keys unless 'bare'). */
+type Round = readonly [view: MembershipResult, heartbeat: MembershipResult];
 const round = (
   docs: readonly ViewDoc[] | 'fail' = [],
   heartbeat: 'ok' | 'bare' | 'fail' = 'ok',
   at = 0
-): MembershipRound => ({
-  view: docs === 'fail' ? { ok: false, error: '503' } : { ok: true, at, wall: WALL, docs },
-  heartbeat:
-    heartbeat === 'fail'
-      ? { ok: false, error: '429' }
-      : { ok: true, at, advertised: heartbeat === 'ok', seqNo: 1, primaryTerm: 1 },
-});
+): Round => [
+  docs === 'fail'
+    ? { type: 'view', ok: false, error: '503' }
+    : { type: 'view', ok: true, at, wall: WALL, docs },
+  heartbeat === 'fail'
+    ? { type: 'heartbeat', ok: false, error: '429' }
+    : { type: 'heartbeat', ok: true, at, advertised: heartbeat === 'ok' },
+];
 const peer = (
   id: string,
   seqNo: number,
@@ -51,17 +55,19 @@ const peer = (
   lastSeen,
 });
 
-/** The round with its view and acknowledgement at `at`. */
-const stamp = (r: MembershipRound, at: number): MembershipRound => ({
-  view: r.view.ok ? { ...r.view, at } : r.view,
-  heartbeat: r.heartbeat.ok ? { ...r.heartbeat, at } : r.heartbeat,
-});
-/** Applies rounds at the given times. */
-const apply = (
-  rounds: Array<[number, MembershipRound]>,
-  from = initialMembership
-): MembershipState =>
-  rounds.reduce((state, [at, r]) => membershipModel(config, state, stamp(r, at)).state, from);
+const stamp = (result: MembershipResult, at: number): MembershipResult =>
+  result.ok ? { ...result, at } : result;
+/** Applies rounds (VIEW, then HEARTBEAT) at the given times. */
+const apply = (rounds: Array<[number, Round]>, from = initialMembership): MembershipState =>
+  rounds.reduce(
+    (state, [at, [view, heartbeat]]) =>
+      membershipModel(
+        config,
+        membershipModel(config, state, stamp(view, at)).state,
+        stamp(heartbeat, at)
+      ).state,
+    from
+  );
 
 /** A key that `winner` outranks `loser` for. */
 const keyWonBy = (winner: string, loser: string): string => {
@@ -89,7 +95,8 @@ describe('owns', () => {
 
   it.each<[string, MembershipState, string, readonly string[], number, boolean]>([
     ['before any round', initialMembership, mine, [mine], 0, false],
-    ['before the join wait', apply([[0, round()]]), mine, [mine], 0, false],
+    ['one heartbeat interval after joining: still waiting', joined, mine, [mine], HB, false],
+    ['just before the join wait ends', joined, mine, [mine], J - 1, false],
     [
       'without a successful view, even when heartbeating and joined',
       apply([
@@ -98,11 +105,11 @@ describe('owns', () => {
       ]),
       mine,
       [mine],
-      HB,
+      J,
       false,
     ],
-    ['after the join wait and a view', joined, mine, [mine], HB, true],
-    ['a key it does not advertise', joined, mine, [], HB, false],
+    ['after the join wait and a view', joined, mine, [mine], J, true],
+    ['a key it does not advertise', joined, mine, [], J, false],
     [
       'when its heartbeat is too old',
       joined,
@@ -119,7 +126,7 @@ describe('owns', () => {
       ]),
       k,
       [k],
-      HB,
+      J,
       false,
     ],
     [
@@ -130,7 +137,7 @@ describe('owns', () => {
       ]),
       k,
       [k],
-      HB,
+      J,
       true,
     ],
     [
@@ -141,7 +148,7 @@ describe('owns', () => {
       ]),
       k,
       [k],
-      HB,
+      J,
       true,
     ],
   ])('%s', (_, state, key, advertised, now, expected) => {
@@ -149,7 +156,7 @@ describe('owns', () => {
   });
 
   it('takes the key of a peer whose seq_no stays unchanged across successful views', () => {
-    const rounds: Array<[number, MembershipRound]> = [];
+    const rounds: Array<[number, Round]> = [];
     for (let t = 0; t <= timings.peerLivenessTimeout + HB; t += HB)
       rounds.push([t, round([peer('peer', 1, [k])])]);
     const state = apply(rounds);
@@ -157,7 +164,7 @@ describe('owns', () => {
   });
 
   it('never ages peers during a view outage longer than the liveness timeout', () => {
-    const rounds: Array<[number, MembershipRound]> = [[0, round([peer('peer', 1, [k])])]];
+    const rounds: Array<[number, Round]> = [[0, round([peer('peer', 1, [k])])]];
     for (let t = HB; t <= 3 * timings.peerLivenessTimeout; t += HB) rounds.push([t, round('fail')]);
     const now = 3 * timings.peerLivenessTimeout;
     expect(owns(apply(rounds), k, [k], now, config)).toBe(false);
@@ -165,79 +172,160 @@ describe('owns', () => {
 });
 
 describe('membershipModel', () => {
-  it('re-joins after regaining liveness: one more interval before owning', () => {
+  const [viewOk, beatOk] = round();
+
+  it.each<[string, MembershipState, MembershipResult, Partial<MembershipState>, number]>([
+    ['VIEW + a view', initialMembership, viewOk, { phase: 'HEARTBEAT', viewReadAt: 0 }, 0],
+    [
+      'VIEW + a failed view: the previous view stays',
+      { ...initialMembership, viewReadAt: 7 },
+      round('fail')[0],
+      { phase: 'HEARTBEAT', viewReadAt: 7 },
+      0,
+    ],
+    [
+      'HEARTBEAT + an acknowledgement with keys: alive and joining',
+      { ...initialMembership, phase: 'HEARTBEAT' },
+      beatOk,
+      { phase: 'VIEW', lastAckAt: 0, joinAckAt: 0 },
+      HB,
+    ],
+    [
+      'HEARTBEAT + an acknowledgement without keys: alive, not joining yet',
+      { ...initialMembership, phase: 'HEARTBEAT' },
+      round([], 'bare')[1],
+      { phase: 'VIEW', lastAckAt: 0, joinAckAt: undefined },
+      HB,
+    ],
+    [
+      'HEARTBEAT + a failure: nothing changes',
+      { ...initialMembership, phase: 'HEARTBEAT', lastAckAt: 3 },
+      round([], 'fail')[1],
+      { phase: 'VIEW', lastAckAt: 3 },
+      HB,
+    ],
+  ])('%s', (_, state, result, expected, wait) => {
+    const step = membershipModel(config, state, result);
+    expect(step.state).toMatchObject(expected);
+    expect(step.wait).toBe(wait);
+  });
+
+  it('applies a view before the heartbeat is sent: ownership follows it at once', () => {
+    const k = keyWonBy('peer', 'me');
+    const owner = apply([
+      [0, round()],
+      [J, round()],
+    ]);
+    expect(owns(owner, k, [k], J + HB, config)).toBe(true);
+    // The next round's view shows a peer that outranks this node; no heartbeat result yet.
+    const [view] = round([peer('peer', 1, [k])], 'ok', J + HB);
+    const seen = membershipModel(config, owner, view).state;
+    expect(seen.phase).toBe('HEARTBEAT');
+    expect(owns(seen, k, [k], J + HB, config)).toBe(false);
+  });
+
+  it.each<[MembershipState, MembershipResult]>([
+    [initialMembership, beatOk],
+    [{ ...initialMembership, phase: 'HEARTBEAT' }, viewOk],
+  ])('rejects a result the phase cannot produce (%#)', (state, result) => {
+    expect(() => membershipModel(config, state, result)).toThrow(/unexpected/);
+  });
+
+  it('re-joins after regaining liveness: the join wait starts again', () => {
     const key = keyWonBy('me', 'peer');
     const lapsed = apply([
       [0, round()],
       [HB, round()],
       [HB * 4, round([], 'fail')],
     ]);
-    const recovered = membershipModel(config, lapsed, round([], 'ok', HB * 5)).state;
-    expect(recovered.firstAck).toBe(HB * 5);
-    expect(owns(recovered, key, [key], HB * 5, config)).toBe(false);
-    expect(owns(apply([[HB * 6, round()]], recovered), key, [key], HB * 6, config)).toBe(true);
+    const recovered = apply([[HB * 5, round()]], lapsed);
+    expect(recovered.joinAckAt).toBe(HB * 5);
+    expect(owns(recovered, key, [key], HB * 5 + J - 1, config)).toBe(false);
+    const later = apply([[HB * 6, round()]], recovered);
+    expect(owns(later, key, [key], HB * 5 + J, config)).toBe(true);
   });
 
-  it.each<[string, MembershipRound, Partial<MembershipState>]>([
-    ['both succeed', round(), { lastAck: 0, firstAck: 0, viewAt: 0 }],
-    ['the heartbeat fails', round([], 'fail'), { viewAt: 0 }],
-    ['the view fails', round('fail', 'bare'), { lastAck: 0, firstAck: undefined }],
-  ])('when %s, records it and waits one interval', (_, r, expected) => {
-    const step = membershipModel(config, initialMembership, r);
-    expect(step.state).toMatchObject(expected);
-    expect(step.wait).toBe(HB);
-  });
-
-  it('stamps liveness at the acknowledgement, not when the round completes', () => {
-    const r: MembershipRound = {
-      view: { ok: true, at: 100, wall: WALL, docs: [] },
-      heartbeat: { ok: true, at: 40, advertised: true },
-    };
-    expect(membershipModel(config, initialMembership, r).state).toMatchObject({
-      lastAck: 40,
-      firstAck: 40,
-      viewAt: 100,
-    });
-  });
-
-  it('joins only from the first heartbeat that advertised keys', () => {
+  it('joins only from the first heartbeat that advertised keys, and waits from there', () => {
     const bare = apply([[0, round('fail', 'bare')]]);
-    expect(bare.firstAck).toBeUndefined();
+    expect(bare.joinAckAt).toBeUndefined();
     const joined = apply([[HB, round()]], bare);
-    expect(joined.firstAck).toBe(HB);
+    expect(joined.joinAckAt).toBe(HB);
+    // Later acknowledgements do not restart the wait.
+    expect(apply([[2 * HB, round()]], joined).joinAckAt).toBe(HB);
     const key = keyWonBy('me', 'peer');
-    expect(owns(joined, key, [key], HB, config)).toBe(false);
-    expect(owns(joined, key, [key], 2 * HB, config)).toBe(true);
-  });
-
-  it('keeps the version of the last acknowledged heartbeat for a conditional leave', () => {
-    expect(apply([[0, round()]]).written).toEqual({ seqNo: 1, primaryTerm: 1 });
+    expect(owns(joined, key, [key], HB + J - 1, config)).toBe(false);
+    expect(owns(apply([[2 * HB, round()]], joined), key, [key], HB + J, config)).toBe(true);
   });
 });
 
 describe('membershipMachine', () => {
-  it('runs a round every heartbeat interval; an action error counts as a failed round', async () => {
+  it('reads the view, heartbeats at once, then waits one interval; a throwing action is a failed step', async () => {
     const clock = virtualClock();
-    let calls = 0;
-    const views: boolean[] = [];
+    const calls: string[] = [];
+    let beats = 0;
     const machine = membershipMachine(
-      (hasView) => async () => {
-        views.push(hasView);
-        calls++;
-        if (calls === 2) throw new Error('boom');
-        return round([], 'ok', clock.now());
+      {
+        viewRead: async () => {
+          calls.push(`view@${clock.now()}`);
+          return { type: 'view', ok: true, at: clock.now(), wall: WALL, docs: [] };
+        },
+        heartbeat: (hasView) => async () => {
+          calls.push(`beat(${hasView})@${clock.now()}`);
+          if (++beats === 2) throw new Error('boom');
+          return { type: 'heartbeat', ok: true, at: clock.now(), advertised: hasView };
+        },
       },
       config
     );
-    const steps = await take(run(machine, clock), 4);
-    expect(steps.map(({ state }) => state.lastAck)).toEqual([undefined, 0, 0, 2 * HB]);
-    expect(steps[2].event).toEqual({ type: 'round', heartbeatError: 'boom', viewError: 'boom' });
-    expect(views).toEqual([false, true, true]);
-    expect(clock.now()).toBe(2 * HB);
+    const steps = await take(run(machine, clock), 7);
+    expect(calls).toEqual([
+      'view@0',
+      'beat(true)@0',
+      `view@${HB}`,
+      `beat(true)@${HB}`,
+      `view@${2 * HB}`,
+      `beat(true)@${2 * HB}`,
+    ]);
+    expect(steps.map(({ state }) => state.phase)).toEqual([
+      'VIEW',
+      'HEARTBEAT',
+      'VIEW',
+      'HEARTBEAT',
+      'VIEW',
+      'HEARTBEAT',
+      'VIEW',
+    ]);
+    expect(steps[4].event).toEqual({ type: 'heartbeat', error: 'boom' });
+    expect(steps.map(({ state }) => state.lastAckAt)).toEqual([
+      undefined,
+      undefined,
+      0,
+      0,
+      0,
+      0,
+      2 * HB,
+    ]);
+  });
+
+  it('sends no heartbeat once stopped after the view read', async () => {
+    const stop = new AbortController();
+    const heartbeat = jest.fn();
+    const machine = membershipMachine(
+      {
+        viewRead: async () => {
+          stop.abort();
+          return { type: 'view', ok: true, at: 0, wall: WALL, docs: [] };
+        },
+        heartbeat: () => heartbeat,
+      },
+      config
+    );
+    await take(run(machine, virtualClock(), stop.signal), 5);
+    expect(heartbeat).not.toHaveBeenCalled();
   });
 });
 
-describe('membershipRound', () => {
+describe('membershipActions', () => {
   const view = (overrides: object = {}) => ({
     took: 1,
     timed_out: false,
@@ -250,15 +338,17 @@ describe('membershipRound', () => {
     client.search.mockResolvedValue(response as never);
     client.index.mockResolvedValue({ _seq_no: 3, _primary_term: 1 } as never);
     let now = 0;
-    const nextRound = membershipRound({
+    const acks: Array<NodeDocVersion | undefined> = [];
+    const actions = membershipActions({
       client,
       kibanaUuid: 'me',
       kibanaVersion: '9.7.0',
       advertised: () => ['__cleanup', 'k'],
       now: () => (now += 10),
       wall: () => WALL,
+      onAck: (version) => acks.push(version),
     });
-    return { client, nextRound };
+    return { client, actions, acks };
   };
   const keysSent = (client: ReturnType<typeof setup>['client']) =>
     (client.index.mock.calls[0][0] as { document: { keys: string[] } }).document.keys;
@@ -267,31 +357,50 @@ describe('membershipRound', () => {
     ['timed out', view({ timed_out: true })],
     ['with a failed shard', view({ _shards: { total: 1, successful: 0, failed: 1, skipped: 0 } })],
     ['truncated', view({ hits: { total: { value: 1, relation: 'eq' }, hits: [] } })],
-  ])('treats a view read %s as failed and advertises nothing before a first view', async (_, r) => {
-    const { client, nextRound } = setup(r);
-    const result = await nextRound(false)();
-    expect(result.view).toEqual({ ok: false, error: 'incomplete membership view' });
-    expect(keysSent(client)).toEqual([]);
-    expect(result.heartbeat).toMatchObject({ ok: true, advertised: false });
-  });
-
-  it('reads the view first, then heartbeats with its keys, stamped at the acknowledgement', async () => {
-    const { client, nextRound } = setup(view());
-    const result = await nextRound(false)();
-    expect(result.view).toMatchObject({ ok: true, at: 10 });
-    expect(result.heartbeat).toEqual({
-      ok: true,
-      at: 20,
-      advertised: true,
-      seqNo: 3,
-      primaryTerm: 1,
+  ])('treats a view read %s as failed', async (_, response) => {
+    const { actions } = setup(response);
+    expect(await actions.viewRead()).toEqual({
+      type: 'view',
+      ok: false,
+      error: 'incomplete membership view',
     });
-    expect(keysSent(client)).toEqual(['__cleanup', 'k']);
   });
 
-  it('keeps advertising during a view outage once it had a view', async () => {
-    const { client, nextRound } = setup(view({ timed_out: true }));
-    await nextRound(true)();
+  it('stamps the view at its own boundary', async () => {
+    const { actions } = setup(view());
+    expect(await actions.viewRead()).toMatchObject({ type: 'view', ok: true, at: 10, docs: [] });
+  });
+
+  it('advertises nothing before a first view, its keys after; reports each acknowledged version', async () => {
+    const { client, actions, acks } = setup(view());
+    expect(await actions.heartbeat(false)()).toEqual({
+      type: 'heartbeat',
+      ok: true,
+      at: 10,
+      advertised: false,
+    });
+    expect(keysSent(client)).toEqual([]);
+    client.index.mockClear();
+    expect(await actions.heartbeat(true)()).toMatchObject({ ok: true, advertised: true });
     expect(keysSent(client)).toEqual(['__cleanup', 'k']);
+    expect(acks).toEqual([
+      { seqNo: 3, primaryTerm: 1 },
+      { seqNo: 3, primaryTerm: 1 },
+    ]);
+  });
+
+  it('passes the stop signal to its requests and reports a failed heartbeat without an ack', async () => {
+    const { client, actions, acks } = setup(view());
+    const { signal } = new AbortController();
+    await actions.viewRead(signal);
+    client.index.mockRejectedValue(new Error('aborted'));
+    expect(await actions.heartbeat(true)(signal)).toEqual({
+      type: 'heartbeat',
+      ok: false,
+      error: 'aborted',
+    });
+    expect(client.search.mock.calls[0][1]).toEqual({ signal });
+    expect(client.index.mock.calls[0][1]).toEqual({ signal });
+    expect(acks).toEqual([]);
   });
 });
