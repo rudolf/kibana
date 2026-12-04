@@ -30,6 +30,14 @@ describe('classifyStorage', () => {
   });
 });
 
+/** What an operator is told about one index without the other. */
+const incomplete = (found: string) => ({
+  type: 'unusable',
+  reason:
+    `Pubsub storage is incomplete (${found}). ` +
+    `Restore both "${EVENTS}" and "${STATE}" or delete both`,
+});
+
 describe('ensureStorage', () => {
   const responseError = (statusCode: number, type = 'error', reason = '') =>
     new errors.ResponseError(
@@ -142,7 +150,7 @@ describe('ensureStorage', () => {
     const { es, ensure } = setup([EVENTS, STATE]);
     es.generations.push(`${EVENTS}-g2`);
     expect(await ensure()).toEqual({
-      type: 'storage_invalid',
+      type: 'unusable',
       reason: `"${EVENTS}" must resolve to exactly one index, not to ${EVENTS}-g1, ${EVENTS}-g2`,
     });
   });
@@ -160,13 +168,13 @@ describe('ensureStorage', () => {
   });
 
   it.each([
-    ['the events index is lost', [STATE], { events: 'missing', state: 'alias' }],
-    ['the state index is lost', [EVENTS], { events: 'alias', state: 'missing' }],
+    ['the events index is lost', [STATE], 'events: missing, state: alias'],
+    ['the state index is lost', [EVENTS], 'events: alias, state: missing'],
   ])(
     'reports incomplete storage after the grace when %s, creating nothing',
     async (_, existing, found) => {
       const { client, sleep, ensure } = setup(existing);
-      expect(await ensure()).toEqual({ type: 'storage_incomplete', ...found });
+      expect(await ensure()).toEqual(incomplete(found));
       expect(sleep).toHaveBeenCalledTimes(3);
       expect(client.indices.create).not.toHaveBeenCalled();
     }
@@ -175,11 +183,7 @@ describe('ensureStorage', () => {
   it('reports a name taken by a concrete index as incomplete storage', async () => {
     const { es, ensure } = setup([STATE]);
     es.indices.add(EVENTS);
-    expect(await ensure()).toEqual({
-      type: 'storage_incomplete',
-      events: 'invalid',
-      state: 'alias',
-    });
+    expect(await ensure()).toEqual(incomplete('events: invalid, state: alias'));
   });
 
   it('creates at most once: storage still missing after creating is incomplete, not a loop', async () => {
@@ -188,11 +192,7 @@ describe('ensureStorage', () => {
     client.indices.create.mockImplementation(async ({ aliases = {} }) => {
       throw secondWriteIndex(Object.keys(aliases)[0]);
     });
-    expect(await ensure()).toEqual({
-      type: 'storage_incomplete',
-      events: 'missing',
-      state: 'missing',
-    });
+    expect(await ensure()).toEqual(incomplete('events: missing, state: missing'));
     expect(client.indices.create).toHaveBeenCalledTimes(2);
   });
 
@@ -208,7 +208,10 @@ describe('ensureStorage', () => {
   it('reports an events index with more than one shard', async () => {
     const { es, ensure } = setup([EVENTS, STATE]);
     es.shards = 2;
-    expect(await ensure()).toEqual({ type: 'wrong_shard_count', shards: 2 });
+    expect(await ensure()).toEqual({
+      type: 'unusable',
+      reason: `Index "${EVENTS}" has 2 shards; exactly 1 is required`,
+    });
   });
 
   it('reports a transient Elasticsearch failure as retryable and rejects on any other', async () => {
@@ -230,7 +233,7 @@ describe('ensureStorage', () => {
       sleep,
       signal: stop.signal,
     });
-    expect(outcome).toMatchObject({ type: 'storage_incomplete' });
+    expect(outcome).toMatchObject({ type: 'unusable' });
     expect(sleep).toHaveBeenCalledTimes(1);
   });
 });

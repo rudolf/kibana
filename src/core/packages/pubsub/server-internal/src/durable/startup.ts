@@ -15,7 +15,7 @@ import type {
   StateActionMachine,
   Step,
 } from '@kbn/core-base-server-internal';
-import { backoffDelay, EVENTS_INDEX, STATE_INDEX } from './constants';
+import { backoffDelay } from './constants';
 import { ensureStorage, readCheckpoint, retryableOutcome, type StorageOutcome } from './indices';
 import { ensureCursor } from './state_store';
 
@@ -23,7 +23,13 @@ import { ensureCursor } from './state_store';
  * Startup (§3, §13) as a state-action machine with one idempotent action: STARTING until the
  * action reports the storage and this node's cursors ready (ACTIVE), or durable pub/sub cannot run
  * here (DISABLED). Only transient Elasticsearch failures are retried, a bounded number of times;
- * lost storage, a wrong shard count and unexpected errors disable at once.
+ * unusable storage and unexpected errors disable at once.
+ *
+ * It is a machine of its own, not a phase of the consumption machine: it runs, and decides
+ * whether the node accepts durable publishes, on nodes that consume nothing; it gives up after
+ * a bounded number of attempts where the loop backs off for ever; and membership, cleanup and
+ * the touch start after it, not after the loop. It is not in the specs, whose traces begin
+ * once a node is enrolled.
  */
 export type StartupState =
   /** `failures`: transient failures so far. */
@@ -74,37 +80,20 @@ export const startupModel = (
   // The action reports transient failures itself: a rejection is a bug or a misconfiguration.
   if (!result.ok) return disabled(result.error.message);
   const { outcome, sample } = result.value;
-  switch (outcome.type) {
-    case 'ready':
-      return { state: { type: 'ACTIVE' }, event: { type: 'active' }, wait: 0 };
-    case 'storage_incomplete':
-      return disabled(
-        `Pubsub storage is incomplete (events: ${outcome.events}, state: ${outcome.state}). ` +
-          `Restore both "${EVENTS_INDEX}" and "${STATE_INDEX}" or delete both; ` +
-          'durable pub/sub is disabled on this node.'
-      );
-    case 'storage_invalid':
-      return disabled(
-        `Pubsub storage is unusable: ${outcome.reason}. ` +
-          'Durable pub/sub is disabled on this node.'
-      );
-    case 'wrong_shard_count':
-      return disabled(
-        `Index "${EVENTS_INDEX}" has ${outcome.shards} shards; exactly 1 is required.`
-      );
-    case 'retryable': {
-      const failures = state.failures + 1;
-      if (failures >= maxAttempts) {
-        return disabled(`${outcome.error} (after ${failures} attempts)`);
-      }
-      const delay = backoffDelay(sample, failures, BACKOFF_BASE, BACKOFF_CAP) + BACKOFF_MIN;
-      return {
-        state: { type: 'STARTING', failures },
-        event: { type: 'retrying', attempt: failures, delay, error: outcome.error },
-        wait: delay,
-      };
-    }
+  if (outcome.type === 'ready') {
+    return { state: { type: 'ACTIVE' }, event: { type: 'active' }, wait: 0 };
   }
+  if (outcome.type === 'unusable') return disabled(outcome.reason);
+  const failures = state.failures + 1;
+  if (failures >= maxAttempts) {
+    return disabled(`${outcome.error} (after ${failures} attempts)`);
+  }
+  const delay = backoffDelay(sample, failures, BACKOFF_BASE, BACKOFF_CAP) + BACKOFF_MIN;
+  return {
+    state: { type: 'STARTING', failures },
+    event: { type: 'retrying', attempt: failures, delay, error: outcome.error },
+    wait: delay,
+  };
 };
 
 export const startupMachine = (

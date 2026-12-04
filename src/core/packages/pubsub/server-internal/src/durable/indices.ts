@@ -171,15 +171,11 @@ export const readGeneration = async (client: ElasticsearchClient): Promise<Gener
 
 export type StorageOutcome =
   | { readonly type: 'ready'; readonly uuid: string }
-  /** The events alias is not usable as one log (it resolves to several indices, or vanished). */
-  | { readonly type: 'storage_invalid'; readonly reason: string }
-  /** Lost or foreign storage: an operator restores both indices or deletes both. */
-  | {
-      readonly type: 'storage_incomplete';
-      readonly events: StorageState;
-      readonly state: StorageState;
-    }
-  | { readonly type: 'wrong_shard_count'; readonly shards: number }
+  /**
+   * Lost, foreign or misshapen storage, for an operator to repair: one index without the other,
+   * an alias that is not one log, a wrong shard count. Never retried.
+   */
+  | { readonly type: 'unusable'; readonly reason: string }
   /** A transient Elasticsearch failure, or indices that are not yet readable: try again. */
   | { readonly type: 'retryable'; readonly error: string };
 
@@ -248,7 +244,12 @@ export const ensureStorage = async ({
         continue;
       }
       if (waited >= grace || signal?.aborted) {
-        return { type: 'storage_incomplete', events, state };
+        return {
+          type: 'unusable',
+          reason:
+            `Pubsub storage is incomplete (events: ${events}, state: ${state}). ` +
+            `Restore both "${EVENTS_INDEX}" and "${STATE_INDEX}" or delete both`,
+        };
       }
       await sleep(POLL_INTERVAL, signal);
       waited += POLL_INTERVAL;
@@ -257,9 +258,11 @@ export const ensureStorage = async ({
       return { type: 'retryable', error: `pubsub indices are not readable after ${READY_TIMEOUT}` };
     }
     const { uuid, shards } = await readGeneration(client);
-    return shards === 1 ? { type: 'ready', uuid } : { type: 'wrong_shard_count', shards };
+    if (shards === 1) return { type: 'ready', uuid };
+    const reason = `Index "${EVENTS_INDEX}" has ${shards} shards; exactly 1 is required`;
+    return { type: 'unusable', reason };
   } catch (error) {
-    if (error instanceof StorageLost) return { type: 'storage_invalid', reason: error.message };
+    if (error instanceof StorageLost) return { type: 'unusable', reason: error.message };
     return retryableOutcome(error);
   }
 };

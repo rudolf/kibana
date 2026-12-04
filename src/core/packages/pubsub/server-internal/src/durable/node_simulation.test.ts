@@ -12,6 +12,7 @@ import { loggerMock } from '@kbn/logging-mocks';
 import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
 import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
+import { settlements } from './invoke';
 import { submitPositions, withFacts } from './loop_actions';
 import { loopMachine, type LoopActions } from './loop_machine';
 import type { KeyRecord, LoopEvent, LoopState } from './loop_model';
@@ -44,7 +45,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const stop = new AbortController();
   const abandon = new AbortController();
   const wake = new WakeSignal();
-  const hung = new Map<string, boolean>();
+  const abandoned = settlements(() => wake.wake());
   const logger = loggerMock.create();
   logger.error.mockImplementation((message) => void trace.push(`log ${String(message)}`));
 
@@ -70,7 +71,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
       }),
     read: (keys) =>
       guard(async () => {
-        const settled = new Set([...hung].flatMap(([id, done]) => (done ? [id] : [])));
+        const settled = abandoned.settled(keys.keys());
         const at = time.now();
         const ids = readableIds(keys, config, owned, settled, at);
         const facts = { type: 'read', admitted: owned, settled, at } as const;
@@ -113,13 +114,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             admitted: (id) => id === N || owned.has(id),
             stop: stop.signal,
             abandon: abandon.signal,
-            onHung: (id, settled) => {
-              hung.set(id, false);
-              void settled.then(() => {
-                hung.set(id, true);
-                wake.wake();
-              });
-            },
+            onHung: abandoned.track,
           },
           work
         )),
@@ -144,9 +139,6 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const done = (async () => {
     for await (const step of run(loopMachine(actions, config, keys), time)) {
       steps.push(step);
-      for (const id of hung.keys()) {
-        if (step.state.keys.get(id)?.status.type !== 'HUNG') hung.delete(id);
-      }
     }
   })();
   const latest = () => steps[steps.length - 1].state;

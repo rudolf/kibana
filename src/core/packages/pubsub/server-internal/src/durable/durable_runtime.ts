@@ -24,6 +24,7 @@ import { collectAbandonedCursors, runCleanup } from './cleanup';
 import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
+import { settlements } from './invoke';
 import { loopActions } from './loop_actions';
 import { loopMachine } from './loop_machine';
 import type { KeyInfo, Keys, LoopEvent } from './loop_model';
@@ -82,8 +83,7 @@ export class DurableRuntime {
   /** Aborted at the end of the shutdown grace: running invocations are abandoned. */
   private readonly abandon = new AbortController();
   private readonly wake = new WakeSignal();
-  /** Keys with an abandoned invocation, and whether it has settled. */
-  private readonly hung = new Map<string, boolean>();
+  private readonly settlements = settlements(() => this.wake.wake());
   /** Overlap signals seen on this node (see `ReplaySignal`). */
   private replays = 0;
   private membership = initialMembership;
@@ -135,7 +135,9 @@ export class DurableRuntime {
         );
       }
       if (event.type === 'disabled') {
-        logger.error(`Durable pubsub is disabled on this node: ${event.reason}`);
+        logger.error(
+          `Pubsub startup failed: ${event.reason}. Durable pub/sub is disabled on this node.`
+        );
       }
     });
     // Still STARTING: Kibana is stopping, or the machine failed (logged by `drive`).
@@ -236,13 +238,7 @@ export class DurableRuntime {
       admitted: (id: string) => this.specs.get(id)?.scope === 'node' || this.owns(id),
       stop,
       abandon: this.abandon.signal,
-      onHung: (id: string, settled: Promise<void>) => {
-        this.hung.set(id, false);
-        void settled.then(() => {
-          if (this.hung.has(id)) this.hung.set(id, true);
-          this.wake.wake();
-        });
-      },
+      onHung: this.settlements.track,
     };
     const actions = loopActions({
       client,
@@ -254,16 +250,13 @@ export class DurableRuntime {
       wall: () => clock.wall(),
       random: () => clock.random(),
       admitted: () => new Set([...this.infos.keys()].filter((id) => this.owns(id))),
-      settled: () => new Set([...this.hung].flatMap(([id, settled]) => (settled ? [id] : []))),
+      settled: () => this.settlements.settled(this.infos.keys()),
       deliver: (work) => deliver(handlers, work),
     });
     const start = now();
     this.keys = new Map([...this.infos.keys()].map((id) => [id, initialRecord(start)]));
     this.loop = this.drive('consumption', loopMachine(actions, config, this.keys), (step) => {
       this.keys = step.state.keys;
-      for (const id of this.hung.keys()) {
-        if (this.keys.get(id)?.status.type !== 'HUNG') this.hung.delete(id);
-      }
       if (!('type' in step.event)) this.report(step.event);
     });
   }

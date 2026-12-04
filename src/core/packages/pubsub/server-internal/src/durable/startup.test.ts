@@ -42,24 +42,10 @@ describe('startupModel', () => {
     ['ready → ACTIVE', starting(), ok({ type: 'ready' }), { type: 'ACTIVE' }, 0],
     ['ready after failures → ACTIVE', starting(2), ok({ type: 'ready' }), { type: 'ACTIVE' }, 0],
     [
-      'incomplete storage → DISABLED at once',
+      'unusable storage → DISABLED at once, with its reason',
       starting(),
-      ok({ type: 'storage_incomplete', events: 'missing', state: 'alias' }),
-      { type: 'DISABLED' },
-      0,
-    ],
-    [
-      'an events alias that is not one log → DISABLED at once',
-      starting(),
-      ok({ type: 'storage_invalid', reason: 'must resolve to exactly one index' }),
-      { type: 'DISABLED', reason: expect.stringContaining('must resolve to exactly one index') },
-      0,
-    ],
-    [
-      'wrong shard count → DISABLED at once',
-      starting(),
-      ok({ type: 'wrong_shard_count', shards: 2 }),
-      { type: 'DISABLED', reason: expect.stringContaining('has 2 shards') },
+      ok({ type: 'unusable', reason: 'has 2 shards' }),
+      { type: 'DISABLED', reason: 'has 2 shards' },
       0,
     ],
     [
@@ -96,17 +82,6 @@ describe('startupModel', () => {
     expect(step.wait).toBe(wait);
   });
 
-  it('names what an operator must do about incomplete storage', () => {
-    const outcome = { type: 'storage_incomplete', events: 'alias', state: 'invalid' } as const;
-    expect(startupModel(MAX, starting(), ok(outcome)).event).toEqual({
-      type: 'disabled',
-      reason:
-        'Pubsub storage is incomplete (events: alias, state: invalid). Restore both ' +
-        '".kibana-pubsub-events" and ".kibana-pubsub-state" or delete both; ' +
-        'durable pub/sub is disabled on this node.',
-    });
-  });
-
   it('rejects a result once startup has ended', () => {
     expect(() => startupModel(MAX, { type: 'ACTIVE' }, ok({ type: 'ready' }))).toThrow(
       'unexpected startup result in ACTIVE'
@@ -137,8 +112,8 @@ describe('startupMachine', () => {
     expect(seen[seen.length - 1]).toMatchObject({ type: 'DISABLED' });
   });
 
-  it('does not retry incomplete storage', async () => {
-    const lost = { type: 'storage_incomplete', events: 'missing', state: 'alias' } as const;
+  it('does not retry unusable storage', async () => {
+    const lost = { type: 'unusable', reason: 'incomplete' } as const;
     expect((await states([lost])).attempts).toBe(1);
   });
 });
@@ -180,9 +155,7 @@ describe('startupAction', () => {
   });
 
   it.each<StorageOutcome>([
-    { type: 'storage_incomplete', events: 'missing', state: 'alias' },
-    { type: 'storage_invalid', reason: 'two indices' },
-    { type: 'wrong_shard_count', shards: 3 },
+    { type: 'unusable', reason: 'two indices' },
     { type: 'retryable', error: '503' },
   ])('reports $type from the storage without writing cursors', async (outcome) => {
     storage(outcome);

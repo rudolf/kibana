@@ -62,3 +62,27 @@ export const invokeWithTimeout = async (
     settled: outcome.then(() => undefined),
   };
 };
+
+/** The abandoned invocations that are still running: a key waits for its own to settle. */
+export interface Settlements {
+  /** Notes an abandoned invocation of `key`; `settled` resolves when it has finally ended. */
+  readonly track: (key: string, settled: Promise<void>) => void;
+  /** The keys among `keys` with no abandoned invocation still running. */
+  readonly settled: (keys: Iterable<string>) => Set<string>;
+}
+
+/** `onSettled` is called whenever an abandoned invocation ends. */
+export const settlements = (onSettled: () => void): Settlements => {
+  // A key has one invocation at a time, so its name identifies the invocation.
+  const running = new Set<string>();
+  return {
+    track: (key, settled) => {
+      running.add(key);
+      void settled.then(() => {
+        running.delete(key);
+        onSettled();
+      });
+    },
+    settled: (keys) => new Set([...keys].filter((key) => !running.has(key))),
+  };
+};
