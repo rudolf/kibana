@@ -91,8 +91,6 @@ const read = (
     const info = config.keys.get(id);
     if (!info) continue;
     let record = settle(before, settled.has(id));
-    // Persist only what you run: drop the advance of a key no longer owned, whatever its status.
-    if (info.cluster && !owned.has(id)) record = { ...record, scan: undefined, unsaved: false };
     if (isStuck(record, now, config.timings)) {
       stuck.push(id);
       record = { ...record, warnedAt: now };
@@ -175,7 +173,7 @@ const delivered = (
 const committed = (
   config: LoopConfig,
   state: StateOf<'COMMIT'>,
-  { stored, owned, stopping, sample }: ResultOf<'committed'>,
+  { stored, stopping, sample }: ResultOf<'committed'>,
   now: number
 ): LoopStep => {
   const keys = new Map(state.keys);
@@ -184,11 +182,6 @@ const committed = (
     if (!record) continue;
     const persisted = Math.max(record.persisted, seqNo);
     keys.set(id, { ...record, persisted, persistedAt: now, unsaved: false });
-  }
-  for (const [id, record] of keys) {
-    if (config.keys.get(id)?.cluster && !owned.has(id) && record.scan) {
-      keys.set(id, { ...record, scan: undefined, unsaved: false });
-    }
   }
   const next = { ...state, keys };
   if (state.final) return go({ phase: 'DONE', keys, errors: state.errors });

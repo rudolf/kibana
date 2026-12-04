@@ -27,7 +27,7 @@ export type KeyStatus =
   | { readonly type: 'STOPPED'; readonly reason: string };
 
 export interface KeyRecord {
-  /** Handled or scanned through, in memory, in log `uuid`; dropped while the node does not run the key. */
+  /** Handled or scanned through, in memory, in log `uuid`. */
   readonly scan?: { readonly uuid: string; readonly position: number };
   /** Cursor value last read or stored, and when this node last stored it. */
   readonly persisted: number;
@@ -180,8 +180,6 @@ export type LoopOutput =
   | {
       readonly type: 'committed';
       readonly stored: ReadonlyArray<{ readonly id: string; readonly seqNo: number }>;
-      /** Ownership the commit used; advances of other cluster-scope keys are dropped. */
-      readonly owned: ReadonlySet<string>;
     }
   | { readonly type: 'failed'; readonly error: string };
 export type LoopResult = Facts & LoopOutput;

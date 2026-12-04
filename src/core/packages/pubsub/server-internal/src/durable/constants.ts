@@ -14,6 +14,10 @@ export const STATE_INDEX = '.kibana-pubsub-state';
 /** Timings (ms). Only `retention` and `maxConcurrentHandlers` are configurable. */
 export interface DurableTimings {
   readonly heartbeatInterval: number;
+  /** Search sees a heartbeat within this of its write (the state index refresh interval). */
+  readonly refreshBudget: number;
+  /** A cursor write is applied within this of its submission when Elasticsearch is healthy. */
+  readonly commitMargin: number;
   /** A node starts no handler unless a heartbeat was acknowledged this recently. */
   readonly selfLivenessTimeout: number;
   /** A peer whose heartbeat `_seq_no` has not changed for this long is dead. */
@@ -47,6 +51,8 @@ export interface DurableTimings {
 
 export const DEFAULT_TIMINGS: DurableTimings = {
   heartbeatInterval: 10_000,
+  refreshBudget: 1_000,
+  commitMargin: 500,
   selfLivenessTimeout: 20_000,
   peerLivenessTimeout: 30_000,
   staleDocAge: 5 * 60_000,
@@ -68,6 +74,21 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   shutdownGrace: 3_000,
   storageGrace: 30_000,
 };
+
+/**
+ * How long a node waits after joining before it runs cluster-scope keys (handoff variant a):
+ * one view interval and the refresh for every peer to see it, then a full DELIVER and its
+ * cursor write for a peer to finish what it had started. Derived, so that changing a timing
+ * cannot silently shorten the handoff. `Handoff.tla`: JoinWait.
+ */
+export const joinWait = ({
+  heartbeatInterval,
+  refreshBudget,
+  drainBudget,
+  handlerTimeout,
+  commitMargin,
+}: DurableTimings): number =>
+  heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin;
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;

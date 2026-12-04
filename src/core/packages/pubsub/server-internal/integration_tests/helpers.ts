@@ -31,6 +31,8 @@ export const TOPIC = 'orders';
  */
 export const FAST_TIMINGS: DurableTimings = {
   heartbeatInterval: 1_500,
+  refreshBudget: 1_000,
+  commitMargin: 250,
   selfLivenessTimeout: 3_000,
   peerLivenessTimeout: 4_500,
   staleDocAge: 60_000,

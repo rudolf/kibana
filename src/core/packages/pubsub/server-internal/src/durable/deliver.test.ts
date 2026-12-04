@@ -195,7 +195,7 @@ describe('deliver', () => {
     );
   });
 
-  it('rechecks ownership after the hook: no recovery write for a key lost meanwhile', async () => {
+  it('writes the recovery after the hook even if the key was lost meanwhile', async () => {
     let owned = true;
     const hook = async () => {
       owned = false;
@@ -210,8 +210,8 @@ describe('deliver', () => {
       runs: () => owned,
     });
     const { outcomes } = await time.run(deliver(deps, [lost]));
-    expect(outcomes).toEqual([{ id: 'a' }]);
-    expect(client.bulk).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([{ id: 'a', recoveredTo: 9 }]);
+    expect(client.bulk).toHaveBeenCalledTimes(1);
   });
 
   it('at shutdown starts nothing new but records completions within the grace', async () => {

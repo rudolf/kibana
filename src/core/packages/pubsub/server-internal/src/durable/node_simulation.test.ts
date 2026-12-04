@@ -126,12 +126,12 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
       })),
     commit: (keys, final) =>
       guard(async () => {
-        const due = duePositions(keys, config, owned, time.now(), final);
+        const due = duePositions(keys, config, time.now(), final);
         for (const { id, seqNo } of due) {
           es.cursors.set(id, Math.max(es.cursors.get(id) ?? -1, seqNo));
           trace.push(`commit ${id}@${seqNo} at ${time.now()}`);
         }
-        return { type: 'committed', stored: due.map(({ id, seqNo }) => ({ id, seqNo })), owned };
+        return { type: 'committed', stored: due.map(({ id, seqNo }) => ({ id, seqNo })) };
       }),
   };
 
@@ -280,7 +280,7 @@ describe('node simulation', () => {
     expect(sim.phase()).toBe('DONE');
   });
 
-  it('drops an advance while not owned, even during backoff, and resumes from the cursor', async () => {
+  it('starts nothing while not owned, keeps what it earned, and resumes from the cursor', async () => {
     const sim = await start();
     let fail = true;
     sim.handlers.set(C, (event, { attempt }) => {
@@ -294,7 +294,8 @@ describe('node simulation', () => {
     sim.setOwned([]);
     sim.wake();
     await sim.time.advance(timings.minCycleInterval * 2);
-    expect(sim.key(C)?.scan).toBeUndefined();
+    expect(sim.key(C)?.scan).toMatchObject({ position: 5 });
+    expect(handled(sim.trace, C)).toEqual([`${C} e5#1`, `${C} e6#1`]);
     // Another node handles e6 meanwhile.
     sim.es.cursors.set(C, 6);
     fail = false;

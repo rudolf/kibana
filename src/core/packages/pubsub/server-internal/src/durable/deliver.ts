@@ -50,7 +50,7 @@ export interface DeliverDeps {
   readonly deadline: number;
   readonly now: () => number;
   readonly sleep: Sleep;
-  /** Whether this node runs the key now; checked before every invocation and the recovery write. */
+  /** Whether this node runs the key now; checked before every invocation (new work only). */
   readonly runs: (id: string) => boolean;
   /** Shutdown: no invocation starts; handlers' signals abort, their completions still count. */
   readonly stop: AbortSignal;
@@ -103,7 +103,7 @@ const deliverEvents = async (
   return { id, delivered, completed: true };
 };
 
-/** `onHistoryLost`, then the error log, then the cursor write (if this node still runs the key). */
+/** `onHistoryLost`, then the error log, then the cursor write, whoever runs the key by then. */
 const recover = async (
   deps: DeliverDeps,
   spec: KeySpec,
@@ -117,7 +117,6 @@ const recover = async (
       hook(lost, { signal })
     );
     if (failure) return { id, failure };
-    if (!deps.runs(id)) return { id };
   }
   deps.logger.error(
     `Pubsub consumer "${spec.consumer}" (scope: ${spec.scope}) on topic "${spec.topic}" lost ` +

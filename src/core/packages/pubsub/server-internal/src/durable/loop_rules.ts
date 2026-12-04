@@ -208,19 +208,14 @@ export interface Due {
 }
 
 /**
- * Positions to store, only of keys this node runs: cluster scope as soon as events were handled,
- * scanned advances and node scope lazily, everything when `force`d (shutdown).
+ * Positions to store: cluster scope as soon as events were handled, scanned advances and node
+ * scope lazily, everything when `force`d (shutdown). Ownership plays no part: a position this
+ * node earned is stored even if the key has moved on (handoff variant a; the write is a maximum).
  */
-export const duePositions = (
-  keys: Keys,
-  config: LoopConfig,
-  owned: ReadonlySet<string>,
-  now: number,
-  force: boolean
-): Due[] =>
+export const duePositions = (keys: Keys, config: LoopConfig, now: number, force: boolean): Due[] =>
   [...keys].flatMap(([id, { scan, persisted, persistedAt, unsaved }]) => {
     const info = config.keys.get(id);
-    if (!info || !scan || scan.position <= persisted || !runs(info, owned)) return [];
+    if (!info || !scan || scan.position <= persisted) return [];
     const due =
       force || (info.cluster && unsaved) || now - persistedAt >= config.timings.lazyPersistInterval;
     return due ? [{ id, uuid: scan.uuid, seqNo: scan.position, node: !info.cluster }] : [];

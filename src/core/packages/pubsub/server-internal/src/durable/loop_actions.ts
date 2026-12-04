@@ -151,11 +151,10 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
     deliver: (work) => guard(async () => ({ type: 'delivered', ...(await deps.deliver(work)) })),
     commit: (keys, final) =>
       guard(async () => {
-        const owned = deps.owned();
-        const due = duePositions(keys, config, owned, deps.now(), final);
+        const due = duePositions(keys, config, deps.now(), final);
         const touchedAt = new Date(deps.wall()).toISOString();
         const stored = due.length > 0 ? await storePositions(client, due, touchedAt) : [];
-        return { type: 'committed', stored, owned };
+        return { type: 'committed', stored };
       }),
   };
 };

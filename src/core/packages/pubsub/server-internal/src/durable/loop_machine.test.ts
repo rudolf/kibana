@@ -204,7 +204,7 @@ describe('loopModel: (state, result) → next', () => {
     [
       'COMMIT + committed',
       states.COMMIT,
-      { type: 'committed', stored: [{ id: C, seqNo: 9 }], owned: OWNED },
+      { type: 'committed', stored: [{ id: C, seqNo: 9 }] },
       false,
       {
         phase: 'WAIT',
@@ -215,28 +215,28 @@ describe('loopModel: (state, result) → next', () => {
     [
       'COMMIT (more) + committed',
       { ...states.COMMIT, more: true },
-      { type: 'committed', stored: [], owned: OWNED },
+      { type: 'committed', stored: [] },
       false,
       { phase: 'WAIT', idle: 0 },
     ],
     [
       'COMMIT (failed cycle) + committed',
       { ...states.COMMIT, failure: 'x', errors: 2 },
-      { type: 'committed', stored: [], owned: OWNED },
+      { type: 'committed', stored: [] },
       false,
       { phase: 'WAIT', errors: 3, pause: 2_000, idle: 0 },
     ],
     [
       'COMMIT + committed, stopping',
       states.COMMIT,
-      { type: 'committed', stored: [], owned: OWNED },
+      { type: 'committed', stored: [] },
       true,
       { phase: 'COMMIT', final: true },
     ],
     [
       'final COMMIT + committed',
       { ...states.COMMIT, final: true },
-      { type: 'committed', stored: [], owned: OWNED },
+      { type: 'committed', stored: [] },
       false,
       { phase: 'DONE' },
     ],
@@ -289,7 +289,7 @@ describe('loopModel: (state, result) → next', () => {
   it.each<[LoopState, LoopOutput]>([
     [states.WAIT, readOf()],
     [states.READ, { type: 'woken' }],
-    [states.SEARCH, { type: 'committed', stored: [], owned: OWNED }],
+    [states.SEARCH, { type: 'committed', stored: [] }],
     [states.DELIVER, { type: 'woken' }],
     [states.COMMIT, { type: 'delivered', outcomes: [], duration: 0 }],
   ])('rejects a result the phase cannot produce (%#)', (state, output) => {
@@ -301,15 +301,15 @@ describe('loopModel: per-key effects', () => {
   const keyAfter = (state: LoopState, output: LoopOutput, id = C) =>
     step(state, output).state.keys.get(id);
 
-  it('READ drops the advance of a key no longer owned, even in backoff', () => {
+  it('READ keeps what a key no longer owned has earned, for COMMIT to store', () => {
     const keys = keysOf({
       scan: scanAt(9),
       unsaved: true,
       status: { type: 'BACKOFF', until: NOW + 1 },
     });
     expect(keyAfter({ ...states.READ, keys }, readOf(undefined, NONE))).toMatchObject({
-      scan: undefined,
-      unsaved: false,
+      scan: scanAt(9),
+      unsaved: true,
     });
   });
 
@@ -381,23 +381,19 @@ describe('loopModel: per-key effects', () => {
     expect(next.event.delivered).toEqual({ duration: 2_500, slowest: C });
   });
 
-  it('COMMIT records stored positions and drops advances of keys not owned', () => {
+  it('COMMIT records stored positions, whoever owns the keys', () => {
     const state: LoopState = {
       ...states.COMMIT,
       keys: keysOf({ scan: scanAt(9), unsaved: true }, { scan: scanAt(7) }),
     };
-    const next = step(state, {
-      type: 'committed',
-      stored: [{ id: N, seqNo: 7 }],
-      owned: NONE,
-    }).state;
+    const next = step(state, { type: 'committed', stored: [{ id: N, seqNo: 7 }] }).state;
     expect(next.keys.get(N)).toMatchObject({ persisted: 7, persistedAt: NOW, unsaved: false });
-    expect(next.keys.get(C)).toMatchObject({ scan: undefined, unsaved: false });
+    expect(next.keys.get(C)).toMatchObject({ scan: scanAt(9), unsaved: true });
   });
 
   it('COMMIT idles only until the earliest key backoff', () => {
     const keys = keysOf({ status: { type: 'BACKOFF', until: NOW + 3_000 } });
-    const next = step({ ...states.COMMIT, keys }, { type: 'committed', stored: [], owned: OWNED });
+    const next = step({ ...states.COMMIT, keys }, { type: 'committed', stored: [] });
     expect(next.state).toMatchObject({ phase: 'WAIT', idle: 3_000 - timings.minCycleInterval });
   });
 

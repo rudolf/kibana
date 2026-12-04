@@ -337,27 +337,18 @@ describe('fold', () => {
 describe('duePositions', () => {
   const lazy = timings.lazyPersistInterval;
   const at = (id: string, r: Partial<KeyRecord>) => new Map([[id, record({ persisted: 4, ...r })]]);
-  it.each<[string, Map<string, KeyRecord>, ReadonlySet<string>, number, boolean, number[]]>([
+  it.each<[string, Map<string, KeyRecord>, number, boolean, number[]]>([
     [
       'cluster scope with handled events: at once',
       at(C, { scan: scanAt(9), unsaved: true }),
-      OWNED,
       1,
       false,
       [9],
     ],
-    [
-      'cluster scope, only scanned: not yet',
-      at(C, { scan: scanAt(9) }),
-      OWNED,
-      lazy - 1,
-      false,
-      [],
-    ],
+    ['cluster scope, only scanned: not yet', at(C, { scan: scanAt(9) }), lazy - 1, false, []],
     [
       'cluster scope, only scanned: after the lazy interval',
       at(C, { scan: scanAt(9) }),
-      OWNED,
       lazy,
       false,
       [9],
@@ -365,7 +356,6 @@ describe('duePositions', () => {
     [
       'node scope with handled events: lazily',
       at(N, { scan: scanAt(9), unsaved: true }),
-      NONE,
       lazy - 1,
       false,
       [],
@@ -373,29 +363,25 @@ describe('duePositions', () => {
     [
       'node scope after the lazy interval',
       at(N, { scan: scanAt(9), unsaved: true }),
-      NONE,
       lazy,
       false,
       [9],
     ],
     [
-      'not owned: never, even forced',
+      'ownership plays no part: what was handled is stored',
       at(C, { scan: scanAt(9), unsaved: true }),
-      NONE,
-      lazy,
-      true,
-      [],
+      1,
+      false,
+      [9],
     ],
-    ['nothing new', at(C, { scan: scanAt(4), unsaved: true }), OWNED, lazy, true, []],
-    ['forced at shutdown', at(N, { scan: scanAt(9) }), NONE, 0, true, [9]],
-  ])('%s', (_, keys, owned, now, force, expected) => {
-    expect(duePositions(keys, config, owned, now, force).map(({ seqNo }) => seqNo)).toEqual(
-      expected
-    );
+    ['nothing new', at(C, { scan: scanAt(4), unsaved: true }), lazy, true, []],
+    ['forced at shutdown', at(N, { scan: scanAt(9) }), 0, true, [9]],
+  ])('%s', (_, keys, now, force, expected) => {
+    expect(duePositions(keys, config, now, force).map(({ seqNo }) => seqNo)).toEqual(expected);
   });
 
   it('marks node-scope positions so they carry touched_at', () => {
-    expect(duePositions(at(N, { scan: scanAt(9) }), config, NONE, 0, true)).toEqual([
+    expect(duePositions(at(N, { scan: scanAt(9) }), config, 0, true)).toEqual([
       { id: N, uuid: 'u1', seqNo: 9, node: true },
     ]);
   });
