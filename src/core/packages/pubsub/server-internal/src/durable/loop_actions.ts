@@ -113,13 +113,13 @@ export const withFacts =
     return { ...output, stopping: stop.aborted, sample: random() };
   };
 
-/** The ES and handler side of the consumption machine. Actions report failures as results. */
 /** No generation to compare with: the pages are not justified, and the next READ stops the keys. */
 const noGeneration = (error: unknown): undefined => {
   if (error instanceof StorageLost) return undefined;
   throw error;
 };
 
+/** The ES and handler side of the consumption machine. Actions report failures as results. */
 export const loopActions = (deps: LoopActionDeps): LoopActions => {
   const { client, config } = deps;
   const guard = withFacts(deps.stop, deps.random);
