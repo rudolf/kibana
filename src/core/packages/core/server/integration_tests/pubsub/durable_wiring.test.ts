@@ -52,7 +52,10 @@ describe('durable pubsub wiring in Kibana', () => {
     const client = es.es.getClient();
     await waitFor(async () => (await nodeDocs(es)) === 1);
     // Through the alias; the concrete index is created with it.
-    const [events] = Object.values(await client.indices.get({ index: '.kibana-pubsub-events' }));
+    const indices = await client.indices.get({ index: '.kibana-pubsub-events' });
+    const [name] = Object.keys(indices);
+    expect(name).toMatch(/^\.kibana-pubsub-events-[0-9a-f]{12}$/);
+    const events = indices[name];
     expect(events.settings?.index?.number_of_shards).toBe('1');
     expect(Object.keys(events.aliases ?? {})).toEqual(['.kibana-pubsub-events']);
 
