@@ -15,6 +15,7 @@ import {
   CLEANUP_KEY,
   durableKey,
   errorMessage,
+  SLOW_COMMIT_WARNING,
   SLOW_DELIVER_WARNING,
   type Clock,
   type DurableTimings,
@@ -76,6 +77,8 @@ export class DurableRuntime {
   private readonly wake = new WakeSignal();
   /** Keys with an abandoned invocation, and whether it has settled. */
   private readonly hung = new Map<string, boolean>();
+  /** Overlap signals seen on this node (see `ReplaySignal`). */
+  private replays = 0;
   private membership = initialMembership;
   private keys: Keys = new Map();
   private loop: Promise<void> = Promise.resolve();
@@ -211,7 +214,6 @@ export class DurableRuntime {
     const config = { keys: this.infos, timings };
     const stop = this.stopping.signal;
     const handlers = {
-      client,
       logger,
       specs: this.specs,
       maxConcurrentHandlers,
@@ -219,7 +221,7 @@ export class DurableRuntime {
       deadline: timings.drainBudget,
       now,
       sleep,
-      runs: (id: string) => this.specs.get(id)?.scope === 'node' || this.owns(id),
+      admitted: (id: string) => this.specs.get(id)?.scope === 'node' || this.owns(id),
       stop,
       abandon: this.abandon.signal,
       onHung: (id: string, settled: Promise<void>) => {
@@ -239,7 +241,7 @@ export class DurableRuntime {
       now,
       wall: () => clock.wall(),
       random: () => clock.random(),
-      owned: () => new Set([...this.infos.keys()].filter((id) => this.owns(id))),
+      admitted: () => new Set([...this.infos.keys()].filter((id) => this.owns(id))),
       settled: () => new Set([...this.hung].flatMap(([id, settled]) => (settled ? [id] : []))),
       deliver: (work) => deliver(handlers, work),
     });
@@ -254,7 +256,8 @@ export class DurableRuntime {
     });
   }
 
-  private report({ failure, stopped, failed, stuck, delivered }: LoopEvent): void {
+  private report(event: LoopEvent): void {
+    const { failure, stopped, failed, stuck, delivered, committed, replays, unsaved } = event;
     const { logger } = this.options;
     const name = (id: string) => {
       const spec = this.specs.get(id);
@@ -276,6 +279,30 @@ export class DurableRuntime {
       )
     );
     stuck?.forEach((id) => logger.warn(`${name(id)} is not progressing.`));
+    replays?.forEach(({ id, signal, position }) => {
+      this.replays += 1;
+      // Another node ran the key too: its events up to `position` may have been handled twice.
+      const how =
+        signal === 'noop'
+          ? `the position ${position} it stored was saved already`
+          : `the saved position moved to ${position} while this node ran it`;
+      logger.warn(
+        `${name(id)} overlapped with another node: ${how}. Events may have been handled twice ` +
+          `(overlaps on this node so far: ${this.replays}).`
+      );
+    });
+    if (committed && committed.duration > SLOW_COMMIT_WARNING) {
+      logger.warn(
+        `Pubsub took ${committed.duration}ms to store positions; a handoff during such a ` +
+          'write can handle events twice.'
+      );
+    }
+    unsaved?.forEach(({ id, position }) =>
+      logger.error(
+        `${name(id)} could not store its position ${position} at shutdown; ` +
+          'the events after its saved position will be handled again.'
+      )
+    );
     if (delivered) {
       const { duration, slowest } = delivered;
       logger.debug(`Pubsub DELIVER took ${duration}ms.`);

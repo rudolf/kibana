@@ -8,7 +8,7 @@
  */
 
 import { loopMachine, loopModel, type LoopActions } from './loop_machine';
-import type { KeyRecord, LoopOutput, LoopResult, LoopState, Work } from './loop_model';
+import type { CursorWrite, KeyRecord, LoopOutput, LoopResult, LoopState, Work } from './loop_model';
 import {
   C,
   config,
@@ -35,17 +35,32 @@ const result = (output: LoopOutput, stopping = false): LoopResult => ({
   stopping,
   sample: 0.5,
 });
-const readOf = (r?: ReturnType<typeof reads>, owned = OWNED, settled = NONE): LoopOutput => ({
+const readOf = (r?: ReturnType<typeof reads>, admitted = OWNED, settled = NONE): LoopOutput => ({
   type: 'read',
-  owned,
+  admitted,
   settled,
   at: NOW,
   reads: r,
 });
+const searchedOf = (
+  items: Extract<LoopOutput, { type: 'searched' }>['items'],
+  generationAfter: string | undefined = 'u1',
+  retentionFence = -1
+): LoopOutput => ({ type: 'searched', items, generationAfter, retentionFence });
+const committedOf = (...writes: CursorWrite[]): LoopOutput => ({
+  type: 'committed',
+  writes,
+  duration: 5,
+});
+const updated = (id: string, position: number): CursorWrite => ({
+  id,
+  position,
+  outcome: 'updated',
+});
 const work: Work = {
   kind: 'events',
   id: C,
-  uuid: 'u1',
+  generation: 'u1',
   events: [event(5), event(7)],
   scannedTo: 10,
   attempt: 1,
@@ -76,14 +91,14 @@ const states: {
   DELIVER: {
     ...base,
     phase: 'DELIVER',
-    keys: keysOf({ scan: scanAt(4), persisted: 4 }),
+    keys: keysOf({ scan: scanAt(4), knownSavedPosition: 4 }),
     work: [work],
     more: false,
   },
   COMMIT: {
     ...base,
     phase: 'COMMIT',
-    keys: keysOf({ scan: scanAt(9), unsaved: true }),
+    keys: keysOf({ scan: scanAt(9), dirty: 'handled' }),
     more: false,
     final: false,
   },
@@ -137,7 +152,7 @@ describe('loopModel: (state, result) → next', () => {
     [
       'READ + fence passed',
       states.READ,
-      readOf(reads({ fence: 6 }), NONE),
+      readOf(reads({ retentionFence: 6 }), NONE),
       false,
       {
         phase: 'DELIVER',
@@ -145,7 +160,7 @@ describe('loopModel: (state, result) → next', () => {
           {
             kind: 'lost',
             id: N,
-            uuid: 'u1',
+            generation: 'u1',
             lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
           },
         ],
@@ -155,56 +170,62 @@ describe('loopModel: (state, result) → next', () => {
     [
       'SEARCH + pages',
       states.SEARCH,
-      { type: 'searched', items: [{ ok: true, events: [event(5)] }], afterUuid: 'u1', fence: -1 },
+      searchedOf([{ ok: true, events: [event(5)] }]),
       false,
       { phase: 'DELIVER', more: false },
     ],
     [
       'SEARCH + empty page',
       states.SEARCH,
-      { type: 'searched', items: [{ ok: true, events: [] }], afterUuid: 'u1', fence: -1 },
+      searchedOf([{ ok: true, events: [] }]),
       false,
       { phase: 'COMMIT', more: false },
     ],
     [
       'SEARCH + failed sub-search',
       states.SEARCH,
-      { type: 'searched', items: [{ ok: false, error: 'x' }], afterUuid: 'u1', fence: -1 },
+      searchedOf([{ ok: false, error: 'x' }]),
       false,
       { phase: 'COMMIT', failure: 'event search failed: x' },
     ],
-    [
-      'SEARCH, stopping',
-      states.SEARCH,
-      { type: 'searched', items: [], afterUuid: 'u1', fence: -1 },
-      true,
-      { phase: 'COMMIT', final: true },
-    ],
+    ['SEARCH, stopping', states.SEARCH, searchedOf([]), true, { phase: 'COMMIT', final: true }],
     [
       'DELIVER + all handled',
       states.DELIVER,
-      { type: 'delivered', outcomes: [{ id: C, delivered: 7, completed: true }], duration: 5 },
+      {
+        type: 'delivered',
+        outcomes: [{ type: 'handled', id: C, position: 10, drained: true }],
+        duration: 5,
+      },
       false,
       { phase: 'COMMIT', more: false, final: false },
     ],
     [
       'DELIVER + cut short',
       states.DELIVER,
-      { type: 'delivered', outcomes: [{ id: C, delivered: 5 }], duration: 5 },
+      {
+        type: 'delivered',
+        outcomes: [{ type: 'handled', id: C, position: 5, drained: false }],
+        duration: 5,
+      },
       false,
       { phase: 'COMMIT', more: true },
     ],
     [
       'DELIVER, stopping: outcomes still count',
       states.DELIVER,
-      { type: 'delivered', outcomes: [{ id: C, delivered: 5 }], duration: 5 },
+      {
+        type: 'delivered',
+        outcomes: [{ type: 'handled', id: C, position: 5, drained: false }],
+        duration: 5,
+      },
       true,
       { phase: 'COMMIT', final: true },
     ],
     [
       'COMMIT + committed',
       states.COMMIT,
-      { type: 'committed', stored: [{ id: C, seqNo: 9 }] },
+      committedOf(updated(C, 9)),
       false,
       {
         phase: 'WAIT',
@@ -215,30 +236,55 @@ describe('loopModel: (state, result) → next', () => {
     [
       'COMMIT (more) + committed',
       { ...states.COMMIT, more: true },
-      { type: 'committed', stored: [] },
+      committedOf(),
       false,
       { phase: 'WAIT', idle: 0 },
     ],
     [
       'COMMIT (failed cycle) + committed',
       { ...states.COMMIT, failure: 'x', errors: 2 },
-      { type: 'committed', stored: [] },
+      committedOf(),
       false,
       { phase: 'WAIT', errors: 3, pause: 2_000, idle: 0 },
     ],
     [
       'COMMIT + committed, stopping',
       states.COMMIT,
-      { type: 'committed', stored: [] },
+      committedOf(),
       true,
       { phase: 'COMMIT', final: true },
     ],
     [
       'final COMMIT + committed',
       { ...states.COMMIT, final: true },
-      { type: 'committed', stored: [] },
+      committedOf(),
       false,
       { phase: 'DONE' },
+    ],
+    [
+      'COMMIT + a failed write: the cycle failed, back off',
+      { ...states.COMMIT, errors: 2 },
+      committedOf({ id: C, position: 9, outcome: 'failed', error: '429' }),
+      false,
+      { phase: 'WAIT', errors: 3, pause: 2_000, idle: 0 },
+    ],
+    [
+      'READ + the reported loss just found: DELIVER, then COMMIT at once',
+      states.READ,
+      readOf(reads({ retentionFence: 6, checkpoint: 6 })),
+      false,
+      { phase: 'DELIVER', more: false },
+    ],
+    [
+      'DELIVER + loss reported: COMMIT, and read again at once',
+      states.DELIVER,
+      {
+        type: 'delivered',
+        outcomes: [{ type: 'reportedLost', id: C, recoveryTarget: 8 }],
+        duration: 5,
+      },
+      false,
+      { phase: 'COMMIT', more: true },
     ],
     [
       'WAIT + failed',
@@ -289,7 +335,7 @@ describe('loopModel: (state, result) → next', () => {
   it.each<[LoopState, LoopOutput]>([
     [states.WAIT, readOf()],
     [states.READ, { type: 'woken' }],
-    [states.SEARCH, { type: 'committed', stored: [] }],
+    [states.SEARCH, committedOf()],
     [states.DELIVER, { type: 'woken' }],
     [states.COMMIT, { type: 'delivered', outcomes: [], duration: 0 }],
   ])('rejects a result the phase cannot produce (%#)', (state, output) => {
@@ -301,15 +347,17 @@ describe('loopModel: per-key effects', () => {
   const keyAfter = (state: LoopState, output: LoopOutput, id = C) =>
     step(state, output).state.keys.get(id);
 
-  it('READ keeps what a key no longer owned has earned, for COMMIT to store', () => {
+  it('READ keeps what a key no longer admitted has earned, for COMMIT to store', () => {
     const keys = keysOf({
       scan: scanAt(9),
-      unsaved: true,
+      dirty: 'handled',
+      admittedAtRead: true,
       status: { type: 'BACKOFF', until: NOW + 1 },
     });
     expect(keyAfter({ ...states.READ, keys }, readOf(undefined, NONE))).toMatchObject({
       scan: scanAt(9),
-      unsaved: true,
+      dirty: 'handled',
+      admittedAtRead: false,
     });
   });
 
@@ -324,13 +372,65 @@ describe('loopModel: per-key effects', () => {
     expect(next.state.keys.get(C)?.status).toEqual({ type: 'READY' });
   });
 
-  it('READ stops a key whose cursor is missing and reports it', () => {
-    const next = step(states.READ, readOf(reads({ cursors: new Map([[N, cursor(4)]]) })));
-    expect(next.state.keys.get(C)?.status).toMatchObject({ type: 'STOPPED' });
+  it('READ stops a key whose cursor is missing, reports it, and drops its scan for good', () => {
+    const keys = keysOf({ scan: scanAt(9), dirty: 'handled' });
+    const state = { ...states.READ, keys };
+    const next = step(state, readOf(reads({ cursors: new Map([[N, cursor(4)]]) })));
+    expect(next.state.keys.get(C)).toMatchObject({
+      status: { type: 'STOPPED' },
+      scan: undefined,
+      dirty: undefined,
+    });
     expect(next.event.stopped).toEqual([{ id: C, reason: expect.stringMatching(/missing/) }]);
+    // Nothing of a stopped key is written, not even at shutdown.
+    const final = step({ ...states.COMMIT, keys: next.state.keys, final: true }, committedOf());
+    expect(final.event.unsaved).toEqual([]);
   });
 
-  it('READ records the stored cursor as persisted', () => {
+  it('READ stops every key when the storage is gone, instead of retrying', () => {
+    const keys = keysOf(
+      { scan: scanAt(9), dirty: 'handled' },
+      { status: { type: 'BACKOFF', until: NOW + 9 } }
+    );
+    const output: LoopOutput = {
+      type: 'read',
+      admitted: OWNED,
+      settled: NONE,
+      at: NOW,
+      storageLost: 'index ".kibana-pubsub-events" is missing',
+    };
+    const next = step({ ...states.READ, keys }, output);
+    expect(next.state.phase).toBe('COMMIT');
+    for (const id of [C, N]) {
+      expect(next.state.keys.get(id)).toMatchObject({
+        status: { type: 'STOPPED' },
+        scan: undefined,
+      });
+    }
+    expect(next.event.stopped).toHaveLength(2);
+    expect(step(next.state as LoopState, committedOf()).state).toMatchObject({
+      phase: 'WAIT',
+      errors: 0,
+    });
+  });
+
+  it('READ signals a replay when the saved position passed the scan of a key it kept', () => {
+    const kept = keysOf({ scan: scanAt(4), admittedAtRead: true });
+    const cursors = new Map([
+      [C, cursor(6)],
+      [N, cursor(4)],
+    ]);
+    expect(step({ ...states.READ, keys: kept }, readOf(reads({ cursors }))).event.replays).toEqual([
+      { id: C, signal: 'ahead', position: 6 },
+    ]);
+    // Not for a key it was not admitted for at its last READ: someone else ran it meanwhile.
+    const regained = keysOf({ scan: scanAt(4), admittedAtRead: false });
+    expect(
+      step({ ...states.READ, keys: regained }, readOf(reads({ cursors }))).event.replays
+    ).toEqual([]);
+  });
+
+  it('READ records the saved position it read', () => {
     expect(
       keyAfter(
         states.READ,
@@ -343,28 +443,23 @@ describe('loopModel: per-key effects', () => {
           })
         )
       )
-    ).toMatchObject({ persisted: 6, scan: scanAt(6) });
+    ).toMatchObject({ knownSavedPosition: 6, scan: scanAt(6) });
   });
 
   it('SEARCH moves keys with nothing in their page to the page end', () => {
-    const output: LoopOutput = {
-      type: 'searched',
-      items: [{ ok: true, events: [event(5, 'other')] }],
-      afterUuid: 'u1',
-      fence: -1,
-    };
+    const output = searchedOf([{ ok: true, events: [event(5, 'other')] }]);
     expect(keyAfter(states.SEARCH, output)?.scan).toEqual(scanAt(10));
   });
 
   it('DELIVER folds a failure into BACKOFF and reports it, keeping the handled prefix', () => {
     const next = step(states.DELIVER, {
       type: 'delivered',
-      outcomes: [{ id: C, delivered: 5, failure }],
+      outcomes: [{ type: 'handled', id: C, position: 5, drained: false, failure }],
       duration: 5,
     });
     expect(next.state.keys.get(C)).toMatchObject({
       scan: scanAt(5),
-      unsaved: true,
+      dirty: 'handled',
       attempts: 1,
       status: { type: 'BACKOFF' },
     });
@@ -381,19 +476,56 @@ describe('loopModel: per-key effects', () => {
     expect(next.event.delivered).toEqual({ duration: 2_500, slowest: C });
   });
 
-  it('COMMIT records stored positions, whoever owns the keys', () => {
+  it('COMMIT folds each acknowledged write; a failed one keeps its candidate', () => {
     const state: LoopState = {
       ...states.COMMIT,
-      keys: keysOf({ scan: scanAt(9), unsaved: true }, { scan: scanAt(7) }),
+      keys: keysOf({ scan: scanAt(9), dirty: 'handled' }, { scan: scanAt(7) }),
     };
-    const next = step(state, { type: 'committed', stored: [{ id: N, seqNo: 7 }] }).state;
-    expect(next.keys.get(N)).toMatchObject({ persisted: 7, persistedAt: NOW, unsaved: false });
-    expect(next.keys.get(C)).toMatchObject({ scan: scanAt(9), unsaved: true });
+    const next = step(
+      state,
+      committedOf(updated(N, 7), { id: C, position: 9, outcome: 'failed', error: '429' })
+    );
+    expect(next.state.keys.get(N)).toMatchObject({ knownSavedPosition: 7, knownSavedAt: NOW });
+    expect(next.state.keys.get(C)).toMatchObject({ scan: scanAt(9), dirty: 'handled' });
+    expect(next.event.failure?.error).toMatch(/could not store the position of "p.c:orders": 429/);
+    expect(next.event.committed).toEqual({ duration: 5 });
+  });
+
+  it('COMMIT signals a replay when a cluster-scope write changed nothing', () => {
+    const state: LoopState = {
+      ...states.COMMIT,
+      keys: keysOf({ scan: scanAt(9), dirty: 'handled' }, { scan: scanAt(7), dirty: 'handled' }),
+    };
+    const next = step(
+      state,
+      committedOf({ id: C, position: 9, outcome: 'noop' }, { id: N, position: 7, outcome: 'noop' })
+    );
+    expect(next.event.replays).toEqual([{ id: C, signal: 'noop', position: 9 }]);
+    expect(next.state.keys.get(C)).toMatchObject({ knownSavedPosition: 9, dirty: undefined });
+  });
+
+  it('the final COMMIT reports what it could not save, then ends', () => {
+    const final: LoopState = { ...states.COMMIT, final: true };
+    const failedWrite = step(
+      final,
+      committedOf({ id: C, position: 9, outcome: 'failed', error: '429' })
+    );
+    const candidate = { id: C, generation: 'u1', position: 9, node: false };
+    expect(failedWrite).toMatchObject({
+      state: { phase: 'DONE' },
+      event: { unsaved: [candidate] },
+    });
+    const failedAction = step(final, { type: 'failed', error: 'timeout' });
+    expect(failedAction).toMatchObject({
+      state: { phase: 'DONE' },
+      event: { unsaved: [candidate] },
+    });
+    expect(step(final, committedOf(updated(C, 9))).event.unsaved).toEqual([]);
   });
 
   it('COMMIT idles only until the earliest key backoff', () => {
     const keys = keysOf({ status: { type: 'BACKOFF', until: NOW + 3_000 } });
-    const next = step({ ...states.COMMIT, keys }, { type: 'committed', stored: [] });
+    const next = step({ ...states.COMMIT, keys }, committedOf());
     expect(next.state).toMatchObject({ phase: 'WAIT', idle: 3_000 - timings.minCycleInterval });
   });
 

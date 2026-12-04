@@ -54,6 +54,9 @@ export interface LogInfo {
   readonly shards: number;
 }
 
+/** The events or state index is gone: a disaster for an operator (§13), not a transient failure. */
+export class StorageLost extends Error {}
+
 /** HTTP status of an Elasticsearch client error, if any. */
 export const statusCode = (error: unknown): number | undefined =>
   (error as { meta?: { statusCode?: number } } | undefined)?.meta?.statusCode;
@@ -61,6 +64,11 @@ export const statusCode = (error: unknown): number | undefined =>
 const errorType = (error: unknown): string | undefined =>
   (error as { meta?: { body?: { error?: { type?: string } } } } | undefined)?.meta?.body?.error
     ?.type;
+
+/** Whether a request failed because its index (or alias) does not exist. */
+export const indexMissing = (error: unknown): boolean =>
+  error instanceof StorageLost ||
+  (statusCode(error) === 404 && errorType(error) === 'index_not_found_exception');
 
 const settings = (serverless: boolean): IndicesIndexSettings =>
   serverless

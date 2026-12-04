@@ -32,7 +32,7 @@ export const record = (overrides: Partial<KeyRecord> = {}): KeyRecord => ({
   ...initialRecord(0),
   ...overrides,
 });
-export const scanAt = (position: number, uuid = 'u1') => ({ uuid, position });
+export const scanAt = (position: number, generation = 'u1') => ({ generation, position });
 
 export const event = (seqNo: number, topic = 'orders'): StoredEvent => ({
   seqNo,
@@ -49,11 +49,11 @@ export const cursor = (seqNo: number, uuid = 'u1'): CursorDoc => ({
 });
 export const reads = (overrides: Partial<Reads> = {}): Reads => ({
   checkpoint: 10,
-  uuid: 'u1',
+  generation: 'u1',
   cursors: new Map([
     [C, cursor(4)],
     [N, cursor(4)],
   ]),
-  fence: -1,
+  retentionFence: -1,
   ...overrides,
 });

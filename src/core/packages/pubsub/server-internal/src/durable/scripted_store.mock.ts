@@ -34,7 +34,7 @@ export interface ScriptedStore {
   calls: number;
   /**
    * Consulted on every client call, numbered from 1: `before` and `after` throw around the
-   * call's effect (a crash, or an ambiguous write), `reject` makes every delete of a bulk fail.
+   * call's effect (a crash, or an ambiguous write), `reject` makes every item of a bulk fail.
    */
   fault: (call: number, api: string) => Fault;
 }
@@ -139,9 +139,16 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
         } else if (line.update) {
           const id = line.update._id.slice('cursor:'.length);
           const seqNo = operations[i + 1].script?.params.seq_no ?? -1;
-          store.cursors.set(id, Math.max(store.cursors.get(id) ?? -1, seqNo));
-          record({ type: 'cursor', id, seqNo });
-          items.push({ update: { status: 200 } });
+          if (fault === 'reject') {
+            const error = { type: 'es_rejected_execution_exception', reason: 'rejected' };
+            items.push({ update: { status: 429, error } });
+          } else if (seqNo > (store.cursors.get(id) ?? -1)) {
+            store.cursors.set(id, seqNo);
+            record({ type: 'cursor', id, seqNo });
+            items.push({ update: { status: 200, result: 'updated' } });
+          } else {
+            items.push({ update: { status: 200, result: 'noop' } });
+          }
         }
       });
       return { items };

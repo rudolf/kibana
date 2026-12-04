@@ -9,6 +9,8 @@
 
 import { backoffDelay, PAGE_SIZE, type DurableTimings } from './constants';
 import type {
+  CommitCandidate,
+  CursorWrite,
   Group,
   KeyInfo,
   KeyRecord,
@@ -25,17 +27,13 @@ import type { CursorDoc } from './state_store';
 /** Pure rules of the consumption machine, each table-tested on its own. */
 
 export const initialRecord = (now: number): KeyRecord => ({
-  persisted: -1,
-  persistedAt: now,
-  unsaved: false,
+  knownSavedPosition: -1,
+  knownSavedAt: now,
+  admittedAtRead: false,
   attempts: 0,
   lastProgressAt: now,
   status: { type: 'READY' },
 });
-
-/** Whether this node runs the key: node scope always, cluster scope while owned. */
-export const runs = (info: KeyInfo, owned: ReadonlySet<string>): boolean =>
-  !info.cluster || owned.has(info.id);
 
 /** A HUNG key whose invocation settled waits out the rest of its backoff. */
 export const settle = (record: KeyRecord, settled: boolean): KeyRecord =>
@@ -43,14 +41,17 @@ export const settle = (record: KeyRecord, settled: boolean): KeyRecord =>
     ? { ...record, status: { type: 'BACKOFF', until: record.status.until } }
     : record;
 
-/** Whether a key reads at `at`: running, not stopped or hung, and past any backoff. */
-export const readable = (
+/**
+ * Whether a key may read at `at` (`Handoff.tla`: Admitted, at READ): admitted (node scope
+ * always, cluster scope by membership), not stopped or hung, and past any backoff.
+ */
+export const admitRead = (
   info: KeyInfo,
   { status }: KeyRecord,
-  owned: ReadonlySet<string>,
+  admitted: ReadonlySet<string>,
   at: number
 ): boolean =>
-  runs(info, owned) &&
+  (!info.cluster || admitted.has(info.id)) &&
   (status.type === 'READY' ||
     status.type === 'AHEAD' ||
     (status.type === 'BACKOFF' && status.until <= at));
@@ -59,13 +60,13 @@ export const readable = (
 export const readableIds = (
   keys: Keys,
   config: LoopConfig,
-  owned: ReadonlySet<string>,
+  admitted: ReadonlySet<string>,
   settled: ReadonlySet<string>,
   at: number
 ): string[] =>
   [...keys].flatMap(([id, record]) => {
     const info = config.keys.get(id);
-    return info && readable(info, settle(record, settled.has(id)), owned, at) ? [id] : [];
+    return info && admitRead(info, settle(record, settled.has(id)), admitted, at) ? [id] : [];
   });
 
 export type Validation =
@@ -74,28 +75,28 @@ export type Validation =
   | { readonly type: 'ahead'; readonly since: number }
   | { readonly type: 'read'; readonly position: number };
 
-/** §5.3/§13 for one key: read from `position`, or history lost, ahead, or stop. */
+/** §5.3/§13 for one key (`DurableLog.tla`: READFold): read from `position`, or history lost, ahead, or stop. */
 export const validate = (
   id: string,
   { scan, status }: KeyRecord,
   cursor: CursorDoc | undefined,
-  { uuid, fence, checkpoint }: Reads,
+  { generation, retentionFence, checkpoint }: Reads,
   now: number,
   timings: DurableTimings
 ): Validation => {
   if (!cursor) return { type: 'stop', reason: 'its position is missing from the state index' };
-  if (cursor.index_uuid !== uuid) {
+  if (cursor.index_uuid !== generation) {
     return {
       type: 'stop',
-      reason: `its position belongs to events index ${cursor.index_uuid}, not the current ${uuid}`,
+      reason: `its position belongs to events index ${cursor.index_uuid}, not the current ${generation}`,
     };
   }
-  // Trust an in-memory scan only within this log and below the checkpoint.
-  const inMemory = scan?.uuid === uuid && scan.position <= checkpoint ? scan.position : -1;
-  const position = Math.max(cursor.seq_no, inMemory);
-  if (position < fence) {
-    const lost = { reason: 'retention', fromSeqNo: position + 1, toSeqNo: fence } as const;
-    return { type: 'lost', position, work: { kind: 'lost', id, uuid, lost } };
+  // Trust the scan position only within this generation and at or below the checkpoint.
+  const scanned = scan?.generation === generation && scan.position <= checkpoint;
+  const position = Math.max(cursor.seq_no, scanned ? scan.position : -1);
+  if (position < retentionFence) {
+    const lost = { reason: 'retention', fromSeqNo: position + 1, toSeqNo: retentionFence } as const;
+    return { type: 'lost', position, work: { kind: 'lost', id, generation, lost } };
   }
   if (position <= checkpoint) return { type: 'read', position };
   // A primary failover can briefly report a lower checkpoint; longer means lost writes.
@@ -125,18 +126,21 @@ export interface Pages {
   readonly failure?: string;
 }
 
-/** Turns sub-search pages into work; pages are discarded when the log changed or a deletion passed. */
+/**
+ * Turns sub-search pages into work (`DurableLog.tla`: SEARCHFold). The bracket discards every
+ * page if the generation changed, and a page whose start a deletion may have passed.
+ */
 export const planPages = (
   groups: readonly Group[],
-  { uuid, checkpoint }: Reads,
+  { generation, checkpoint }: Reads,
   items: readonly SearchItem[],
-  afterUuid: string,
-  fence: number,
+  generationAfter: string | undefined,
+  retentionFence: number,
   attemptOf: (id: string) => number
 ): Pages => {
   const work: Work[] = [];
   const scanned = new Map<string, number>();
-  if (afterUuid !== uuid) return { work, scanned, more: true };
+  if (generationAfter !== generation) return { work, scanned, more: true };
   let more = false;
   let failure: string | undefined;
   groups.forEach((group, i) => {
@@ -145,7 +149,7 @@ export const planPages = (
       failure ??= `event search failed: ${item ? item.error : 'missing response'}`;
       return;
     }
-    if (fence > group.from) {
+    if (retentionFence > group.from) {
       more = true; // the next READ sees the history loss
       return;
     }
@@ -158,7 +162,7 @@ export const planPages = (
       const [head, ...rest] = events.filter((event) => event.topic === topic);
       if (head) {
         const attempt = attemptOf(id);
-        work.push({ kind: 'events', id, uuid, events: [head, ...rest], scannedTo, attempt });
+        work.push({ kind: 'events', id, generation, events: [head, ...rest], scannedTo, attempt });
       } else {
         scanned.set(id, scannedTo);
       }
@@ -167,59 +171,89 @@ export const planPages = (
   return { work, scanned, more, failure };
 };
 
-const raise = (record: KeyRecord, position: number | undefined): KeyRecord =>
-  record.scan && position !== undefined && position > record.scan.position
-    ? { ...record, scan: { ...record.scan, position } }
-    : record;
+const earn = (
+  record: KeyRecord,
+  position: number,
+  dirty: 'handled' | 'reportedLost',
+  now: number
+): KeyRecord => ({
+  ...record,
+  scan: record.scan && position > record.scan.position ? { ...record.scan, position } : record.scan,
+  // A reported loss still unsaved keeps its claim to the next COMMIT.
+  dirty: record.dirty === 'reportedLost' ? 'reportedLost' : dirty,
+  attempts: 0,
+  lastProgressAt: now,
+});
 
-/** Folds one DELIVER outcome into its key's record; `delay` is set on failure. */
+/**
+ * Folds one DELIVER outcome into its key's record (`DurableLog.tla`: DELIVERFold); `delay` is
+ * set on failure. What was handled or reported lost raises the scan position and marks it dirty.
+ */
 export const fold = (
   before: KeyRecord,
-  work: Work,
-  { delivered, completed, recoveredTo, failure }: Outcome,
+  outcome: Outcome,
   now: number,
   sample: number,
   timings: DurableTimings
 ): { readonly record: KeyRecord; readonly delay?: number } => {
-  let record = raise(before, delivered);
-  if (delivered !== undefined) {
-    record = { ...record, attempts: 0, lastProgressAt: now, unsaved: true };
+  if (outcome.type === 'none') return { record: before };
+  if (outcome.type === 'reportedLost') {
+    return { record: earn(before, outcome.recoveryTarget, 'reportedLost', now) };
   }
-  if (completed && work.kind === 'events') record = raise(record, work.scannedTo);
-  if (recoveredTo !== undefined) {
-    record = raise(record, recoveredTo);
-    const persisted = Math.max(record.persisted, recoveredTo);
-    record = { ...record, attempts: 0, lastProgressAt: now, persisted, persistedAt: now };
-  }
-  if (!failure) return { record };
+  const record =
+    outcome.type === 'handled' ? earn(before, outcome.position, 'handled', now) : before;
+  if (!outcome.failure) return { record };
   const attempts = record.attempts + 1;
   const delay = backoffDelay(sample, attempts, timings.retryBase, timings.retryCap);
-  const status: KeyStatus = failure.timedOut
+  const status: KeyStatus = outcome.failure.timedOut
     ? { type: 'HUNG', since: now, until: now + delay }
     : { type: 'BACKOFF', until: now + delay };
   return { record: { ...record, attempts, status }, delay };
 };
 
-export interface Due {
-  readonly id: string;
-  readonly uuid: string;
-  readonly seqNo: number;
-  readonly node: boolean;
-}
+/** Whether DELIVER left work that the next READ should pick up at once. */
+export const unfinished = (outcome: Outcome): boolean =>
+  outcome.type === 'none' ||
+  outcome.type === 'reportedLost' ||
+  (outcome.type === 'handled' && !outcome.drained && !outcome.failure);
 
 /**
- * Positions to store: cluster scope as soon as events were handled, scanned advances and node
- * scope lazily, everything when `force`d (shutdown). Ownership plays no part: a position this
- * node earned is stored even if the key has moved on (handoff variant a; the write is a maximum).
+ * The commit candidates to submit (`DurableLog.tla`: COMMITSubmit): at once what cluster scope
+ * handled and what either scope reported lost; scanned advances and node scope lazily; everything
+ * when `final` (shutdown). Ownership plays no part: a position this node earned is stored even if
+ * the key has moved on (handoff variant a; the write is a maximum). A stopped key's scan is no
+ * longer justified, and one above the checkpoint waits until that is settled.
  */
-export const duePositions = (keys: Keys, config: LoopConfig, now: number, force: boolean): Due[] =>
-  [...keys].flatMap(([id, { scan, persisted, persistedAt, unsaved }]) => {
+export const planCommit = (
+  keys: Keys,
+  config: LoopConfig,
+  now: number,
+  final: boolean
+): CommitCandidate[] =>
+  [...keys].flatMap(([id, { scan, knownSavedPosition, knownSavedAt, dirty, status }]) => {
     const info = config.keys.get(id);
-    if (!info || !scan || scan.position <= persisted) return [];
+    if (!info || !scan || scan.position <= knownSavedPosition) return [];
+    if (status.type === 'STOPPED' || status.type === 'AHEAD') return [];
     const due =
-      force || (info.cluster && unsaved) || now - persistedAt >= config.timings.lazyPersistInterval;
-    return due ? [{ id, uuid: scan.uuid, seqNo: scan.position, node: !info.cluster }] : [];
+      final ||
+      dirty === 'reportedLost' ||
+      (info.cluster && dirty === 'handled') ||
+      now - knownSavedAt >= config.timings.lazyPersistInterval;
+    const { generation, position } = scan;
+    return due ? [{ id, generation, position, node: !info.cluster }] : [];
   });
+
+/**
+ * Folds one acknowledged cursor write into its key's record (`DurableLog.tla`: CursorAck). A
+ * failed write changes nothing: the candidate stays for the next COMMIT.
+ */
+export const acknowledge = (record: KeyRecord, write: CursorWrite, now: number): KeyRecord => {
+  if (write.outcome === 'failed') return record;
+  const knownSavedPosition = Math.max(record.knownSavedPosition, write.position);
+  const knownSavedAt = write.outcome === 'updated' ? now : record.knownSavedAt;
+  const covered = !record.scan || record.scan.position <= write.position;
+  return { ...record, knownSavedPosition, knownSavedAt, dirty: covered ? undefined : record.dirty };
+};
 
 /** Failing or hung without progress for the warning interval (again after each interval). */
 export const isStuck = (record: KeyRecord, now: number, timings: DurableTimings): boolean => {

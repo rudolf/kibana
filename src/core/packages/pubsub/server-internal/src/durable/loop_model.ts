@@ -15,10 +15,16 @@ import type { CursorDoc } from './state_store';
 /**
  * Data of the node's consumption machine (§14): one plain record per key, each phase's payload,
  * and the actions' results. Pure rules live in `loop_rules.ts`, the model in `loop_machine.ts`.
+ *
+ * Vocabulary, shared with `DurableLog.tla` and `Handoff.tla`: the `generation` is the events
+ * index UUID; the `checkpoint` bounds every read; the `retentionFence` is the position at or
+ * below which events may be deleted; the saved position is the cursor document; the scan
+ * position is how far this node has handled or scanned, in memory; a commit candidate is a scan
+ * position to write; being `admitted` is a local predicate that gates new work, not a lock.
  */
 export type KeyStatus =
   | { readonly type: 'READY' }
-  /** The cursor is above the checkpoint (a primary failover), since `since`. */
+  /** The saved position is above the checkpoint (a primary failover), since `since`. */
   | { readonly type: 'AHEAD'; readonly since: number }
   /** Retry the head after `until`. */
   | { readonly type: 'BACKOFF'; readonly until: number }
@@ -27,13 +33,20 @@ export type KeyStatus =
   | { readonly type: 'STOPPED'; readonly reason: string };
 
 export interface KeyRecord {
-  /** Handled or scanned through, in memory, in log `uuid`. */
-  readonly scan?: { readonly uuid: string; readonly position: number };
-  /** Cursor value last read or stored, and when this node last stored it. */
-  readonly persisted: number;
-  readonly persistedAt: number;
-  /** Events were handled past `persisted`: cluster scope stores them at the next COMMIT. */
-  readonly unsaved: boolean;
+  /** Handled or scanned through, in memory, in this generation. */
+  readonly scan?: { readonly generation: string; readonly position: number };
+  /** The saved position as this node last read or wrote it, and when it last wrote it. */
+  readonly knownSavedPosition: number;
+  readonly knownSavedAt: number;
+  /**
+   * The scan position holds progress that is not saved yet: events were `handled` (cluster scope
+   * stores them at the next COMMIT, node scope lazily), or a history loss was `reportedLost`
+   * (stored at the next COMMIT in both scopes). A scan that only moved over other topics is not
+   * dirty and is stored lazily.
+   */
+  readonly dirty?: 'handled' | 'reportedLost';
+  /** Cluster scope: this node was admitted for the key at its last READ. */
+  readonly admittedAtRead: boolean;
   /** Consecutive failures at the head. */
   readonly attempts: number;
   readonly lastProgressAt: number;
@@ -46,7 +59,7 @@ export type Keys = ReadonlyMap<string, KeyRecord>;
 export interface KeyInfo {
   readonly id: string;
   readonly topic: string;
-  /** Cluster scope: runs only while owned, stored right after delivery. Node scope: always, lazily. */
+  /** Cluster scope: new work only while admitted, stored right after delivery. Node scope: always, lazily. */
   readonly cluster: boolean;
 }
 
@@ -59,7 +72,7 @@ export type Work =
   | {
       readonly kind: 'events';
       readonly id: string;
-      readonly uuid: string;
+      readonly generation: string;
       readonly events: readonly [StoredEvent, ...StoredEvent[]];
       /** Attempt of the head event (1 on its first try). */
       readonly attempt: number;
@@ -69,7 +82,7 @@ export type Work =
   | {
       readonly kind: 'lost';
       readonly id: string;
-      readonly uuid: string;
+      readonly generation: string;
       readonly lost: PubSubHistoryLost;
     };
 
@@ -79,11 +92,12 @@ export interface Group {
   readonly keys: ReadonlyArray<{ readonly id: string; readonly topic: string }>;
 }
 
+/** READ's samples: the checkpoint first, then the generation, then cursors and fence. */
 export interface Reads {
   readonly checkpoint: number;
-  readonly uuid: string;
+  readonly generation: string;
   readonly cursors: ReadonlyMap<string, CursorDoc>;
-  readonly fence: number;
+  readonly retentionFence: number;
 }
 
 export type SearchItem =
@@ -97,16 +111,43 @@ export interface Failure {
   readonly timedOut: boolean;
 }
 
-/** One key's DELIVER outcome; a key that started nothing (deadline, ownership) has only `id`. */
-export interface Outcome {
+/** One key's DELIVER outcome: what was invoked, and what that earned. */
+export type Outcome =
+  /** Nothing was invoked: the deadline passed, the node is stopping or is not admitted. */
+  | { readonly type: 'none'; readonly id: string }
+  /**
+   * Events were handled through `position` (the page end if `drained`); `failure` is the next
+   * event's, which is retried at the head.
+   */
+  | {
+      readonly type: 'handled';
+      readonly id: string;
+      readonly position: number;
+      readonly drained: boolean;
+      readonly failure?: Failure;
+    }
+  /** The history loss was reported (hook, then log): `recoveryTarget` is the fence to save. */
+  | { readonly type: 'reportedLost'; readonly id: string; readonly recoveryTarget: number }
+  /** The head event or the history-loss hook failed: nothing earned. */
+  | { readonly type: 'failed'; readonly id: string; readonly failure: Failure };
+
+/** A scan position to write to its cursor (`node`: node scope, written with `touched_at`). */
+export interface CommitCandidate {
   readonly id: string;
-  /** Last event handled. */
-  readonly delivered?: number;
-  /** Every event of the work was handled. */
-  readonly completed?: boolean;
-  /** History loss handled: the cursor was moved to this fence. */
-  readonly recoveredTo?: number;
-  readonly failure?: Failure;
+  readonly generation: string;
+  readonly position: number;
+  readonly node: boolean;
+}
+
+/**
+ * One cursor write, acknowledged: `updated` raised the saved position; `noop` found it at or
+ * above the candidate already (or in another generation); `failed` wrote nothing.
+ */
+export interface CursorWrite {
+  readonly id: string;
+  readonly position: number;
+  readonly outcome: 'updated' | 'noop' | 'failed';
+  readonly error?: string;
 }
 
 interface Base {
@@ -138,7 +179,7 @@ export type LoopState =
       readonly more: boolean;
       /** The cycle failed with this error: back off after committing. */
       readonly failure?: string;
-      /** Shutdown: store every advance, then DONE. */
+      /** Shutdown: store every candidate, then DONE. */
       readonly final: boolean;
     })
   | (Base & { readonly phase: 'DONE' });
@@ -155,21 +196,23 @@ export type LoopOutput =
   | { readonly type: 'woken' }
   | {
       readonly type: 'read';
-      /** Cluster-scope keys this node owns now. */
-      readonly owned: ReadonlySet<string>;
+      /** Cluster-scope keys this node is admitted for now. */
+      readonly admitted: ReadonlySet<string>;
       /** HUNG keys whose invocation has settled. */
       readonly settled: ReadonlySet<string>;
-      /** Monotonic time readability was decided at. */
+      /** Monotonic time admission was decided at. */
       readonly at: number;
       /** Absent when no key could read. */
       readonly reads?: Reads;
+      /** The events or state index is gone: every key stops. */
+      readonly storageLost?: string;
     }
   | {
       readonly type: 'searched';
       readonly items: readonly SearchItem[];
-      /** Bracket: log identity and fence after the search. */
-      readonly afterUuid: string;
-      readonly fence: number;
+      /** Bracket: generation (absent if the events index is gone) and fence after the search. */
+      readonly generationAfter: string | undefined;
+      readonly retentionFence: number;
     }
   | {
       readonly type: 'delivered';
@@ -179,7 +222,8 @@ export type LoopOutput =
     }
   | {
       readonly type: 'committed';
-      readonly stored: ReadonlyArray<{ readonly id: string; readonly seqNo: number }>;
+      readonly writes: readonly CursorWrite[];
+      readonly duration: number;
     }
   | { readonly type: 'failed'; readonly error: string };
 export type LoopResult = Facts & LoopOutput;
@@ -190,6 +234,14 @@ export interface KeyFailure extends Failure {
   readonly delay: number;
 }
 
+/** A sign that another node ran the key too: counted and logged, never acted on. */
+export interface ReplaySignal {
+  readonly id: string;
+  /** `noop`: a cursor write found the position saved already. `ahead`: READ found the saved position above this node's scan for a key it kept. */
+  readonly signal: 'noop' | 'ahead';
+  readonly position: number;
+}
+
 /** What a step reports, for logging. */
 export interface LoopEvent {
   readonly failure?: { readonly error: string; readonly delay: number };
@@ -198,4 +250,8 @@ export interface LoopEvent {
   /** Keys failing or hung without progress for the warning interval. */
   readonly stuck?: readonly string[];
   readonly delivered?: { readonly duration: number; readonly slowest?: string };
+  readonly committed?: { readonly duration: number };
+  readonly replays?: readonly ReplaySignal[];
+  /** Shutdown ended with these candidates unsaved: their events are handled again. */
+  readonly unsaved?: readonly CommitCandidate[];
 }

@@ -8,17 +8,19 @@
  */
 
 import { PAGE_SIZE } from './constants';
-import type { KeyRecord, Outcome, SearchItem, Work } from './loop_model';
+import type { CursorWrite, KeyRecord, Outcome, SearchItem } from './loop_model';
 import {
-  duePositions,
+  acknowledge,
+  admitRead,
   fold,
   groupByStart,
   idleFor,
   isStuck,
+  planCommit,
   planPages,
-  readable,
   readableIds,
   settle,
+  unfinished,
   validate,
   type Validation,
 } from './loop_rules';
@@ -40,11 +42,11 @@ import type { CursorDoc } from './state_store';
 const cluster = { id: C, topic: 'orders', cluster: true };
 const node = { id: N, topic: 'orders', cluster: false };
 
-describe('readable / settle', () => {
+describe('admitRead / settle', () => {
   it.each<[string, KeyRecord, boolean, ReadonlySet<string>, boolean]>([
-    ['READY, owned', record(), true, OWNED, true],
-    ['READY, not owned', record(), true, NONE, false],
-    ['node scope, never owned', record(), false, NONE, true],
+    ['READY, admitted', record(), true, OWNED, true],
+    ['READY, not admitted', record(), true, NONE, false],
+    ['node scope needs no admission', record(), false, NONE, true],
     ['AHEAD', record({ status: { type: 'AHEAD', since: 0 } }), true, OWNED, true],
     [
       'BACKOFF not expired',
@@ -57,7 +59,7 @@ describe('readable / settle', () => {
     ['HUNG', record({ status: { type: 'HUNG', since: 0, until: 0 } }), true, OWNED, false],
     ['STOPPED', record({ status: { type: 'STOPPED', reason: 'x' } }), true, OWNED, false],
   ])('%s', (_, r, isCluster, owned, expected) => {
-    expect(readable(isCluster ? cluster : node, r, owned, 100)).toBe(expected);
+    expect(admitRead(isCluster ? cluster : node, r, owned, 100)).toBe(expected);
   });
 
   it('a settled HUNG key waits out the rest of its backoff', () => {
@@ -134,7 +136,7 @@ describe('validate', () => {
       'fence passed',
       record(),
       cursor(4),
-      { fence: 8 },
+      { retentionFence: 8 },
       0,
       'lost',
       {
@@ -142,12 +144,21 @@ describe('validate', () => {
         work: {
           kind: 'lost',
           id: C,
-          uuid: 'u1',
+          generation: 'u1',
           lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 8 },
         },
       },
     ],
-    ['at the fence', record(), cursor(8), { fence: 8 }, 0, 'read', { position: 8 }],
+    ['at the fence', record(), cursor(8), { retentionFence: 8 }, 0, 'read', { position: 8 }],
+    [
+      'a reported loss not saved yet is not reported again',
+      record({ scan: scanAt(8), dirty: 'reportedLost' }),
+      cursor(4),
+      { retentionFence: 8 },
+      0,
+      'read',
+      { position: 8 },
+    ],
     [
       'above the checkpoint: AHEAD from now',
       record(),
@@ -212,16 +223,16 @@ describe('planPages', () => {
     },
   ];
   const ok = (events = [event(5), event(7)]): SearchItem => ({ ok: true, events });
-  const plan = (items: SearchItem[], afterUuid = 'u1', fence = -1) =>
-    planPages(groups, reads(), items, afterUuid, fence, () => 2);
+  const plan = (items: SearchItem[], generationAfter: string | undefined, fence = -1) =>
+    planPages(groups, reads(), items, generationAfter, fence, () => 2);
 
   it('turns a short page into work up to the checkpoint; a key without events just scans', () => {
-    expect(plan([ok()])).toEqual({
+    expect(plan([ok()], 'u1')).toEqual({
       work: [
         {
           kind: 'events',
           id: C,
-          uuid: 'u1',
+          generation: 'u1',
           events: [event(5), event(7)],
           scannedTo: 10,
           attempt: 2,
@@ -235,13 +246,14 @@ describe('planPages', () => {
 
   it('a full page ends at its last event and asks for more', () => {
     const full = Array.from({ length: PAGE_SIZE }, (_, i) => event(5 + i));
-    const pages = plan([ok(full)]);
+    const pages = plan([ok(full)], 'u1');
     expect(pages.more).toBe(true);
     expect(pages.work[0]).toMatchObject({ scannedTo: 4 + PAGE_SIZE });
   });
 
-  it.each<[string, SearchItem[], string, number, object]>([
-    ['the log changed', [ok()], 'u2', -1, { work: [], more: true }],
+  it.each<[string, SearchItem[], string | undefined, number, object]>([
+    ['the generation changed', [ok()], 'u2', -1, { work: [], more: true }],
+    ['the events index is gone', [ok()], undefined, -1, { work: [], more: true }],
     ['a deletion passed the start', [ok()], 'u1', 5, { work: [], more: true }],
     [
       'the sub-search failed',
@@ -257,90 +269,91 @@ describe('planPages', () => {
       -1,
       { work: [], more: false, failure: 'event search failed: missing response' },
     ],
-  ])('discards the page when %s', (_, items, afterUuid, fence, expected) => {
-    expect(plan(items, afterUuid, fence)).toMatchObject({ ...expected, scanned: new Map() });
+  ])('discards the page when %s', (_, items, generationAfter, fence, expected) => {
+    expect(plan(items, generationAfter, fence)).toMatchObject({ ...expected, scanned: new Map() });
   });
 });
 
 describe('fold', () => {
-  const work: Work = {
-    kind: 'events',
-    id: C,
-    uuid: 'u1',
-    events: [event(5), event(7)],
-    scannedTo: 10,
-    attempt: 1,
-  };
-  const lostWork: Work = {
-    kind: 'lost',
-    id: C,
-    uuid: 'u1',
-    lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 8 },
-  };
   const failure = { what: 'handling', error: 'boom', timedOut: false };
-  const before = record({ scan: scanAt(4), persisted: 4, attempts: 2 });
+  const before = record({ scan: scanAt(4), knownSavedPosition: 4, attempts: 2 });
 
-  it.each<[string, Work, Outcome, Partial<KeyRecord>]>([
+  it.each<[string, Outcome, Partial<KeyRecord>]>([
     [
-      'all handled: scanned to the page end',
-      work,
-      { id: C, delivered: 7, completed: true },
-      { scan: scanAt(10), unsaved: true, attempts: 0, lastProgressAt: 100 },
+      'the page drained: scanned to its end',
+      { type: 'handled', id: C, position: 10, drained: true },
+      { scan: scanAt(10), dirty: 'handled', attempts: 0, lastProgressAt: 100 },
     ],
     [
-      'cut short by the deadline',
-      work,
-      { id: C, delivered: 5 },
-      { scan: scanAt(5), unsaved: true, attempts: 0 },
+      'cut short by the deadline: the prefix is earned',
+      { type: 'handled', id: C, position: 5, drained: false },
+      { scan: scanAt(5), dirty: 'handled', attempts: 0 },
     ],
-    ['nothing started', work, { id: C }, { scan: scanAt(4), unsaved: false, attempts: 2 }],
+    ['nothing invoked', { type: 'none', id: C }, { scan: scanAt(4), attempts: 2 }],
     [
       'failed after a prefix: backoff, prefix kept',
-      work,
-      { id: C, delivered: 5, failure },
+      { type: 'handled', id: C, position: 5, drained: false, failure },
       {
         scan: scanAt(5),
-        unsaved: true,
+        dirty: 'handled',
         attempts: 1,
         status: { type: 'BACKOFF', until: 100 + 2_500 },
       },
     ],
     [
       'failed at the head',
-      work,
-      { id: C, failure },
+      { type: 'failed', id: C, failure },
       { scan: scanAt(4), attempts: 3, status: { type: 'BACKOFF', until: 100 + 10_000 } },
     ],
     [
       'timed out: HUNG',
-      work,
-      { id: C, failure: { ...failure, timedOut: true } },
+      { type: 'failed', id: C, failure: { ...failure, timedOut: true } },
       { attempts: 3, status: { type: 'HUNG', since: 100, until: 100 + 10_000 } },
     ],
     [
-      'history loss recovered',
-      lostWork,
-      { id: C, recoveredTo: 8 },
-      { scan: scanAt(8), persisted: 8, persistedAt: 100, attempts: 0 },
+      'history loss reported: the fence is the candidate, not yet known saved',
+      { type: 'reportedLost', id: C, recoveryTarget: 8 },
+      { scan: scanAt(8), dirty: 'reportedLost', knownSavedPosition: 4, attempts: 0 },
     ],
-  ])('%s', (_, w, outcome, expected) => {
-    expect(fold(before, w, outcome, 100, 0.5, timings).record).toMatchObject(expected);
+  ])('%s', (_, outcome, expected) => {
+    expect(fold(before, outcome, 100, 0.5, timings).record).toMatchObject(expected);
+  });
+
+  it('a reported loss still unsaved stays due at once when events are handled after it', () => {
+    const reported = record({ scan: scanAt(8), dirty: 'reportedLost' });
+    const outcome: Outcome = { type: 'handled', id: C, position: 9, drained: true };
+    expect(fold(reported, outcome, 0, 0.5, timings).record).toMatchObject({
+      scan: scanAt(9),
+      dirty: 'reportedLost',
+    });
   });
 
   it('varies the retry delay with the sample', () => {
-    const outcome = { id: C, failure };
-    expect(fold(before, work, outcome, 0, 0.1, timings).delay).toBe(2_000);
-    expect(fold(before, work, outcome, 0, 0.9, timings).delay).toBe(18_000);
+    const outcome: Outcome = { type: 'failed', id: C, failure };
+    expect(fold(before, outcome, 0, 0.1, timings).delay).toBe(2_000);
+    expect(fold(before, outcome, 0, 0.9, timings).delay).toBe(18_000);
+  });
+
+  it.each<[Outcome, boolean]>([
+    [{ type: 'none', id: C }, true],
+    [{ type: 'reportedLost', id: C, recoveryTarget: 8 }, true],
+    [{ type: 'handled', id: C, position: 5, drained: false }, true],
+    [{ type: 'handled', id: C, position: 10, drained: true }, false],
+    [{ type: 'handled', id: C, position: 5, drained: false, failure }, false],
+    [{ type: 'failed', id: C, failure }, false],
+  ])('unfinished(%j) is %s: the next READ follows at once', (outcome, expected) => {
+    expect(unfinished(outcome)).toBe(expected);
   });
 });
 
-describe('duePositions', () => {
+describe('planCommit', () => {
   const lazy = timings.lazyPersistInterval;
-  const at = (id: string, r: Partial<KeyRecord>) => new Map([[id, record({ persisted: 4, ...r })]]);
+  const at = (id: string, r: Partial<KeyRecord>) =>
+    new Map([[id, record({ knownSavedPosition: 4, ...r })]]);
   it.each<[string, Map<string, KeyRecord>, number, boolean, number[]]>([
     [
       'cluster scope with handled events: at once',
-      at(C, { scan: scanAt(9), unsaved: true }),
+      at(C, { scan: scanAt(9), dirty: 'handled' }),
       1,
       false,
       [9],
@@ -355,35 +368,94 @@ describe('duePositions', () => {
     ],
     [
       'node scope with handled events: lazily',
-      at(N, { scan: scanAt(9), unsaved: true }),
+      at(N, { scan: scanAt(9), dirty: 'handled' }),
       lazy - 1,
       false,
       [],
     ],
     [
       'node scope after the lazy interval',
-      at(N, { scan: scanAt(9), unsaved: true }),
+      at(N, { scan: scanAt(9), dirty: 'handled' }),
       lazy,
       false,
       [9],
     ],
     [
-      'ownership plays no part: what was handled is stored',
-      at(C, { scan: scanAt(9), unsaved: true }),
+      'node scope with a reported loss: at once',
+      at(N, { scan: scanAt(9), dirty: 'reportedLost' }),
       1,
       false,
       [9],
     ],
-    ['nothing new', at(C, { scan: scanAt(4), unsaved: true }), lazy, true, []],
-    ['forced at shutdown', at(N, { scan: scanAt(9) }), 0, true, [9]],
-  ])('%s', (_, keys, now, force, expected) => {
-    expect(duePositions(keys, config, now, force).map(({ seqNo }) => seqNo)).toEqual(expected);
+    [
+      'a key in backoff: its handled prefix all the same',
+      at(C, { scan: scanAt(9), dirty: 'handled', status: { type: 'BACKOFF', until: 99 } }),
+      1,
+      false,
+      [9],
+    ],
+    [
+      'a stopped key: never, even at shutdown',
+      at(C, { scan: scanAt(9), dirty: 'handled', status: { type: 'STOPPED', reason: 'x' } }),
+      lazy,
+      true,
+      [],
+    ],
+    [
+      'a key above the checkpoint: not while that lasts',
+      at(C, { scan: scanAt(9), dirty: 'handled', status: { type: 'AHEAD', since: 0 } }),
+      lazy,
+      true,
+      [],
+    ],
+    ['nothing new', at(C, { scan: scanAt(4), dirty: 'handled' }), lazy, true, []],
+    ['everything at shutdown', at(N, { scan: scanAt(9) }), 0, true, [9]],
+  ])('%s', (_, keys, now, final, expected) => {
+    expect(planCommit(keys, config, now, final).map(({ position }) => position)).toEqual(expected);
   });
 
   it('marks node-scope positions so they carry touched_at', () => {
-    expect(duePositions(at(N, { scan: scanAt(9) }), config, 0, true)).toEqual([
-      { id: N, uuid: 'u1', seqNo: 9, node: true },
+    expect(planCommit(at(N, { scan: scanAt(9) }), config, 0, true)).toEqual([
+      { id: N, generation: 'u1', position: 9, node: true },
     ]);
+  });
+});
+
+describe('acknowledge', () => {
+  const before = record({
+    scan: scanAt(9),
+    knownSavedPosition: 4,
+    knownSavedAt: 1,
+    dirty: 'handled',
+  });
+  const write = (outcome: CursorWrite['outcome'], position = 9): CursorWrite => ({
+    id: C,
+    position,
+    outcome,
+  });
+  it.each<[string, CursorWrite, Partial<KeyRecord>]>([
+    [
+      'updated: saved, and no longer dirty',
+      write('updated'),
+      { knownSavedPosition: 9, knownSavedAt: 100, dirty: undefined },
+    ],
+    [
+      'noop: saved at or above the candidate by someone else',
+      write('noop'),
+      { knownSavedPosition: 9, knownSavedAt: 1, dirty: undefined },
+    ],
+    [
+      'failed: the candidate stays for the next COMMIT',
+      write('failed'),
+      { knownSavedPosition: 4, knownSavedAt: 1, dirty: 'handled' },
+    ],
+    [
+      'updated below the scan: what was earned since stays dirty',
+      write('updated', 7),
+      { knownSavedPosition: 7, dirty: 'handled' },
+    ],
+  ])('%s', (_, w, expected) => {
+    expect(acknowledge(before, w, 100)).toMatchObject(expected);
   });
 });
 

@@ -8,7 +8,7 @@
  */
 
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { ensureCursor, touchCursors } from './state_store';
+import { advanceCursors, ensureCursor, touchCursors } from './state_store';
 
 describe('ensureCursor', () => {
   it('creates a cluster-scope cursor if absent and leaves an existing one untouched', async () => {
@@ -41,6 +41,28 @@ describe('ensureCursor', () => {
         upsert: { type: 'cursor', node: 'me', index_uuid: 'u1', seq_no: 7, touched_at: touchedAt },
       })
     );
+  });
+});
+
+describe('advanceCursors', () => {
+  it('resolves with what each write did: a bulk is not one write', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    client.bulk.mockResolvedValue({
+      items: [
+        { update: { status: 200, result: 'updated' } },
+        { update: { status: 200, result: 'noop' } },
+        { update: { status: 429, error: { type: 'rejected', reason: 'too many requests' } } },
+      ],
+    } as never);
+    const position = (key: string) => ({ key, uuid: 'u1', seqNo: 7 });
+    expect(await advanceCursors(client, ['a', 'b', 'c', 'd'].map(position))).toEqual([
+      { outcome: 'updated' },
+      { outcome: 'noop' },
+      { outcome: 'failed', error: 'too many requests' },
+      { outcome: 'failed', error: 'missing response' },
+    ]);
+    expect(await advanceCursors(client, [])).toEqual([]);
+    expect(client.bulk).toHaveBeenCalledTimes(1);
   });
 });
 

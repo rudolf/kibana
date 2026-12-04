@@ -92,6 +92,8 @@ export const joinWait = ({
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;
+/** Storing positions for longer than this is logged: it eats into the join wait's margin. */
+export const SLOW_COMMIT_WARNING = 2_000;
 
 export const PAGE_SIZE = 100;
 export const CLEANUP_PAGE_SIZE = 500;

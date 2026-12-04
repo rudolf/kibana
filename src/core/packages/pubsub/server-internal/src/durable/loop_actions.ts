@@ -15,10 +15,19 @@ import type {
 import type { Action, Sleep } from '@kbn/core-base-server-internal';
 import { errorMessage, EVENTS_INDEX, PAGE_SIZE } from './constants';
 import { toStoredEvent, type EventDoc } from './event_store';
-import { readCheckpoint, requireLogInfo } from './indices';
+import { indexMissing, readCheckpoint, readLogInfo } from './indices';
 import type { LoopActions } from './loop_machine';
-import type { LoopConfig, LoopOutput, LoopResult, Outcome, SearchItem, Work } from './loop_model';
-import { duePositions, readableIds, type Due } from './loop_rules';
+import type {
+  CommitCandidate,
+  CursorWrite,
+  LoopConfig,
+  LoopOutput,
+  LoopResult,
+  Outcome,
+  SearchItem,
+  Work,
+} from './loop_model';
+import { planCommit, readableIds } from './loop_rules';
 import { advanceCursors, readFence, readState } from './state_store';
 import type { WakeSignal } from './wake_signal';
 
@@ -34,8 +43,8 @@ export interface LoopActionDeps {
   readonly now: () => number;
   readonly wall: () => number;
   readonly random: () => number;
-  /** Cluster-scope keys this node owns now. */
-  readonly owned: () => ReadonlySet<string>;
+  /** Cluster-scope keys this node is admitted for now (membership's `owns`). */
+  readonly admitted: () => ReadonlySet<string>;
   /** HUNG keys whose invocation has settled. */
   readonly settled: () => ReadonlySet<string>;
   readonly deliver: (
@@ -43,20 +52,23 @@ export interface LoopActionDeps {
   ) => Promise<{ outcomes: Outcome[]; duration: number; slowest?: string }>;
 }
 
-/** Stores positions (node scope with `touched_at`); resolves with those stored. */
-export const storePositions = async (
+/**
+ * Submits the candidates (node scope with `touched_at`) and resolves with each write as
+ * Elasticsearch acknowledged it (`DurableLog.tla`: Submit, CursorApply, CursorAck).
+ */
+export const submitPositions = async (
   client: ElasticsearchClient,
-  due: readonly Due[],
+  candidates: readonly CommitCandidate[],
   touchedAt: string
-): Promise<Array<{ id: string; seqNo: number }>> => {
-  const positions = due.map(({ id, node, uuid, seqNo }) => ({
+): Promise<CursorWrite[]> => {
+  const positions = candidates.map(({ id, node, generation, position }) => ({
     key: id,
-    uuid,
-    seqNo,
+    uuid: generation,
+    seqNo: position,
     touchedAt: node ? touchedAt : undefined,
   }));
-  const failed = new Set(await advanceCursors(client, positions));
-  return due.filter(({ id }) => !failed.has(id)).map(({ id, seqNo }) => ({ id, seqNo }));
+  const outcomes = await advanceCursors(client, positions);
+  return candidates.map(({ id, position }, i) => ({ id, position, ...outcomes[i] }));
 };
 
 const itemOf = (item: MsearchResponseItem<EventDoc> | undefined): SearchItem => {
@@ -115,18 +127,27 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
       }),
     read: (keys) =>
       guard(async () => {
-        const owned = deps.owned();
+        const admitted = deps.admitted();
         const settled = deps.settled();
         const at = deps.now();
-        const ids = readableIds(keys, config, owned, settled, at);
-        if (ids.length === 0) return { type: 'read', owned, settled, at };
-        // Always a fresh checkpoint: the long-poll is only a wake signal.
-        const checkpoint = await readCheckpoint(client);
-        const { uuid } = await requireLogInfo(client);
-        const { cursors, fence } = await readState(client, ids, uuid);
-        return { type: 'read', owned, settled, at, reads: { checkpoint, uuid, cursors, fence } };
+        const ids = readableIds(keys, config, admitted, settled, at);
+        const facts = { type: 'read', admitted, settled, at } as const;
+        if (ids.length === 0) return facts;
+        try {
+          // Always a fresh checkpoint, sampled first: the long-poll is only a wake signal.
+          const checkpoint = await readCheckpoint(client);
+          const log = await readLogInfo(client);
+          if (!log) return { ...facts, storageLost: `index "${EVENTS_INDEX}" is missing` };
+          const generation = log.uuid;
+          const { cursors, fence } = await readState(client, ids, generation);
+          return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence } };
+        } catch (error) {
+          // A missing index is not retried: every key stops (§13).
+          if (indexMissing(error)) return { ...facts, storageLost: errorMessage(error) };
+          throw error;
+        }
       }),
-    search: ({ checkpoint, uuid }, groups) =>
+    search: ({ checkpoint, generation }, groups) =>
       guard(async () => {
         const searches = groups.flatMap(({ keys, from }) => [
           // `wait_for_checkpoints` is only read from msearch headers; the client types omit it.
@@ -143,18 +164,23 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
         const items =
           (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ??
           response.docs;
-        // Bracket: the pages belong to log `uuid` and no deletion passed their start.
-        const [after, fence] = await Promise.all([requireLogInfo(client), readFence(client, uuid)]);
+        // Bracket: the pages belong to this generation and no deletion passed their start.
+        const [after, retentionFence] = await Promise.all([
+          readLogInfo(client),
+          readFence(client, generation),
+        ]);
         const searched = groups.map((_, i) => itemOf(items[i]));
-        return { type: 'searched', items: searched, afterUuid: after.uuid, fence };
+        return { type: 'searched', items: searched, generationAfter: after?.uuid, retentionFence };
       }),
     deliver: (work) => guard(async () => ({ type: 'delivered', ...(await deps.deliver(work)) })),
     commit: (keys, final) =>
       guard(async () => {
-        const due = duePositions(keys, config, deps.now(), final);
+        const started = deps.now();
+        const candidates = planCommit(keys, config, started, final);
         const touchedAt = new Date(deps.wall()).toISOString();
-        const stored = due.length > 0 ? await storePositions(client, due, touchedAt) : [];
-        return { type: 'committed', stored };
+        const writes =
+          candidates.length > 0 ? await submitPositions(client, candidates, touchedAt) : [];
+        return { type: 'committed', writes, duration: deps.now() - started };
       }),
   };
 };

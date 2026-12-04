@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Sleep } from '@kbn/core-base-server-internal';
 import type { Logger } from '@kbn/logging';
 import type {
@@ -16,11 +15,9 @@ import type {
   PubSubHistoryLostHandler,
   PubSubScope,
 } from '@kbn/core-pubsub-server';
-import { errorMessage } from './constants';
 import type { StoredEvent } from './event_store';
 import { invokeWithTimeout } from './invoke';
 import type { Failure, Outcome, Work } from './loop_model';
-import { advanceCursors } from './state_store';
 
 export type DeliveryHandler = (
   event: PubSubEvent<unknown>,
@@ -41,7 +38,6 @@ export interface KeySpec {
 }
 
 export interface DeliverDeps {
-  readonly client: ElasticsearchClient;
   readonly logger: Logger;
   readonly specs: ReadonlyMap<string, KeySpec>;
   readonly maxConcurrentHandlers: number;
@@ -50,8 +46,11 @@ export interface DeliverDeps {
   readonly deadline: number;
   readonly now: () => number;
   readonly sleep: Sleep;
-  /** Whether this node runs the key now; checked before every invocation (new work only). */
-  readonly runs: (id: string) => boolean;
+  /**
+   * Whether this node is admitted for the key now (`Handoff.tla`: Admitted, at Invoke). It
+   * gates every new invocation; what an invocation earned is kept whatever happens after.
+   */
+  readonly admitted: (id: string) => boolean;
   /** Shutdown: no invocation starts; handlers' signals abort, their completions still count. */
   readonly stop: AbortSignal;
   /** End of the shutdown grace: running invocations are abandoned like timed-out ones. */
@@ -82,64 +81,62 @@ const invoke = async (
   return { what, error: result.error, timedOut: result.settled !== undefined };
 };
 
-/** One key's events, in order, until the first failure, the deadline, or a lost ownership. */
+/** One key's events, in order, until the first failure, the deadline, or the end of admission. */
 const deliverEvents = async (
   deps: DeliverDeps,
   spec: KeySpec,
-  { id, events, attempt: first }: Extract<Work, { kind: 'events' }>,
+  { id, events, attempt: first, scannedTo }: Extract<Work, { kind: 'events' }>,
   canStart: () => boolean
 ): Promise<Outcome> => {
-  let delivered: number | undefined;
+  let handled: number | undefined;
   let attempt = first;
+  const earned = (failure?: Failure): Outcome => {
+    if (handled === undefined)
+      return failure ? { type: 'failed', id, failure } : { type: 'none', id };
+    return { type: 'handled', id, position: handled, drained: false, failure };
+  };
   for (const stored of events) {
-    if (!canStart() || !deps.runs(id)) return { id, delivered };
+    if (!canStart() || !deps.admitted(id)) return earned();
     const failure = await invoke(deps, id, `handling event "${stored.id}"`, (signal) =>
       spec.handler(toEvent(stored), { signal, attempt })
     );
-    if (failure) return { id, delivered, failure };
-    delivered = stored.seqNo;
+    if (failure) return earned(failure);
+    handled = stored.seqNo;
     attempt = 1;
   }
-  return { id, delivered, completed: true };
+  return { type: 'handled', id, position: scannedTo, drained: true };
 };
 
-/** `onHistoryLost`, then the error log, then the cursor write, whoever runs the key by then. */
-const recover = async (
+/**
+ * Reports a history loss: `onHistoryLost`, then the error log. The fence becomes the key's
+ * commit candidate; COMMIT writes it right after, so the order is hook, log, submit, apply, ack.
+ */
+const reportLost = async (
   deps: DeliverDeps,
   spec: KeySpec,
-  { id, lost, uuid }: Extract<Work, { kind: 'lost' }>,
+  { id, lost }: Extract<Work, { kind: 'lost' }>,
   canStart: () => boolean
 ): Promise<Outcome> => {
-  if (!canStart() || !deps.runs(id)) return { id };
+  if (!canStart() || !deps.admitted(id)) return { type: 'none', id };
   const hook = spec.onHistoryLost;
   if (hook) {
     const failure = await invoke(deps, id, 'its history-lost hook', (signal) =>
       hook(lost, { signal })
     );
-    if (failure) return { id, failure };
+    if (failure) return { type: 'failed', id, failure };
   }
   deps.logger.error(
     `Pubsub consumer "${spec.consumer}" (scope: ${spec.scope}) on topic "${spec.topic}" lost ` +
       `events ${lost.fromSeqNo}..${lost.toSeqNo} to retention and continues after them.`
   );
-  try {
-    const failed = await advanceCursors(deps.client, [{ key: id, uuid, seqNo: lost.toSeqNo }]);
-    if (failed.length > 0) throw new Error('cursor update failed');
-  } catch (error) {
-    const failure = {
-      what: 'moving past lost history',
-      error: errorMessage(error),
-      timedOut: false,
-    };
-    return { id, failure };
-  }
-  return { id, recoveredTo: lost.toSeqNo };
+  return { type: 'reportedLost', id, recoveryTarget: lost.toSeqNo };
 };
 
 /**
  * DELIVER (§14, option A): up to `maxConcurrentHandlers` keys in parallel, each key's events in
  * order, waiting for all. No invocation starts after the deadline or once stopping. A timed-out
  * invocation frees its worker at once; its key fails as HUNG until the invocation settles.
+ * DELIVER writes nothing to Elasticsearch: positions are COMMIT's.
  */
 export const deliver = async (
   deps: DeliverDeps,
@@ -158,7 +155,7 @@ export const deliver = async (
       outcomes.push(
         item.kind === 'events'
           ? await deliverEvents(deps, spec, item, canStart)
-          : await recover(deps, spec, item, canStart)
+          : await reportLost(deps, spec, item, canStart)
       );
       const duration = deps.now() - from;
       if (!slowest || duration > slowest.duration) slowest = { id: item.id, duration };

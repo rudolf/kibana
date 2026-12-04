@@ -9,6 +9,7 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { STATE_INDEX } from './constants';
+import { StorageLost } from './indices';
 
 /**
  * Script sources are constants (cached by ES, stable across versions); inputs are params.
@@ -127,7 +128,10 @@ export const readState = async (
   let fence = -1;
   response.docs.forEach((doc, i) => {
     if ('error' in doc) {
-      throw new Error(`Reading "${ids[i]}" failed: ${doc.error.reason}`);
+      const message = `Reading "${ids[i]}" failed: ${doc.error.reason}`;
+      throw doc.error.type === 'index_not_found_exception'
+        ? new StorageLost(message)
+        : new Error(message);
     }
     if (!doc.found || !doc._source) {
       return;
@@ -150,11 +154,19 @@ export const readFence = async (client: ElasticsearchClient, uuid: string): Prom
   return doc.found && doc._source ? doc._source.seq_no : -1;
 };
 
-/** Raises cursors (monotonic, same log only). Resolves with the keys whose update failed. */
+/** What one cursor write did; `noop`: the cursor was at or above the position, or in another generation. */
+export type AdvanceOutcome =
+  | { readonly outcome: 'updated' | 'noop' }
+  | { readonly outcome: 'failed'; readonly error: string };
+
+/**
+ * Raises cursors (a maximum, within the cursor's generation), one bulk item each. Resolves
+ * with each item's outcome, in order: a bulk is not one write.
+ */
 export const advanceCursors = async (
   client: ElasticsearchClient,
   positions: readonly CursorPosition[]
-): Promise<string[]> => {
+): Promise<AdvanceOutcome[]> => {
   if (positions.length === 0) {
     return [];
   }
@@ -168,7 +180,12 @@ export const advanceCursors = async (
     },
   ]);
   const response = await client.bulk({ operations, require_alias: true });
-  return response.items.flatMap((item, i) => (item.update?.error ? [positions[i].key] : []));
+  return positions.map((_, i): AdvanceOutcome => {
+    const item = response.items[i]?.update;
+    if (!item) return { outcome: 'failed', error: 'missing response' };
+    if (item.error) return { outcome: 'failed', error: item.error.reason ?? item.error.type };
+    return { outcome: item.result === 'noop' ? 'noop' : 'updated' };
+  });
 };
 
 /** Raises `fence:<uuid>`: events of that log at or below may be deleted. */

@@ -12,10 +12,10 @@ import { loggerMock } from '@kbn/logging-mocks';
 import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
 import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
-import { withFacts } from './loop_actions';
+import { submitPositions, withFacts } from './loop_actions';
 import { loopMachine, type LoopActions } from './loop_machine';
 import type { KeyRecord, LoopEvent, LoopState } from './loop_model';
-import { duePositions, initialRecord, readableIds } from './loop_rules';
+import { initialRecord, planCommit, readableIds } from './loop_rules';
 import { C, config, N, timings } from './loop_test_helpers';
 import { scheduler } from './scheduler_test_helpers';
 import { append, scriptedStore } from './scripted_store.mock';
@@ -73,15 +73,16 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
         const settled = new Set([...hung].flatMap(([id, done]) => (done ? [id] : [])));
         const at = time.now();
         const ids = readableIds(keys, config, owned, settled, at);
-        if (ids.length === 0) return { type: 'read', owned, settled, at };
+        const facts = { type: 'read', admitted: owned, settled, at } as const;
+        if (ids.length === 0) return facts;
         const cursors = new Map(
           ids.map((id) => [
             id,
             { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
           ])
         );
-        const reads = { checkpoint: es.checkpoint, uuid: es.uuid, cursors, fence: fence() };
-        return { type: 'read', owned, settled, at, reads };
+        const { checkpoint, uuid: generation } = es;
+        return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence() } };
       }),
     search: ({ checkpoint }, groups) =>
       guard(async () => {
@@ -95,14 +96,13 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
             .slice(0, PAGE_SIZE),
         }));
-        return { type: 'searched', items, afterUuid: es.uuid, fence: fence() };
+        return { type: 'searched', items, generationAfter: es.uuid, retentionFence: fence() };
       }),
     deliver: (work) =>
       guard(async () => ({
         type: 'delivered',
         ...(await deliver(
           {
-            client,
             logger,
             specs,
             maxConcurrentHandlers,
@@ -110,7 +110,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             deadline: timings.drainBudget,
             now: time.now,
             sleep: time.sleep,
-            runs: (id) => id === N || owned.has(id),
+            admitted: (id) => id === N || owned.has(id),
             stop: stop.signal,
             abandon: abandon.signal,
             onHung: (id, settled) => {
@@ -126,12 +126,13 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
       })),
     commit: (keys, final) =>
       guard(async () => {
-        const due = duePositions(keys, config, time.now(), final);
-        for (const { id, seqNo } of due) {
-          es.cursors.set(id, Math.max(es.cursors.get(id) ?? -1, seqNo));
-          trace.push(`commit ${id}@${seqNo} at ${time.now()}`);
+        // The real planning and write path, against the scripted store.
+        const candidates = planCommit(keys, config, time.now(), final);
+        const writes = await submitPositions(client, candidates, 'now');
+        for (const { id, position, outcome } of writes) {
+          if (outcome === 'updated') trace.push(`commit ${id}@${position} at ${time.now()}`);
         }
-        return { type: 'committed', stored: due.map(({ id, seqNo }) => ({ id, seqNo })) };
+        return { type: 'committed', writes, duration: 0 };
       }),
   };
 
@@ -303,6 +304,65 @@ describe('node simulation', () => {
     await sim.time.advance(timings.retryCap);
     expect(handled(sim.trace, C)).toEqual([`${C} e5#1`, `${C} e6#1`]);
     expect(sim.key(C)).toMatchObject({ status: { type: 'READY' }, scan: { position: 6 } });
+    await sim.stop();
+  });
+
+  it('stores what it handled even if the key moved on meanwhile, and starts nothing new', async () => {
+    const sim = await start();
+    sim.handlers.set(C, (event, { attempt }) => {
+      sim.trace.push(`${C} ${event.id}#${attempt}`);
+      sim.setOwned([]); // ownership is lost while e5 is being handled
+    });
+    sim.publish(2);
+    await sim.time.advance(2 * timings.minCycleInterval);
+    // e5 was handled once and its position saved; e6 was never invoked here.
+    expect(handled(sim.trace, C)).toEqual([`${C} e5#1`]);
+    expect(sim.es.cursors.get(C)).toBe(5);
+    await sim.stop();
+  });
+
+  it('keeps a position whose write failed and stores it at the next COMMIT, handling nothing twice', async () => {
+    const sim = await start();
+    let rejected = 0;
+    sim.es.fault = (_, api) => (api === 'bulk' && rejected++ === 0 ? 'reject' : undefined);
+    sim.publish();
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.es.cursors.get(C)).toBe(4);
+    expect(sim.key(C)).toMatchObject({ scan: { position: 5 }, dirty: 'handled' });
+    // The failed cycle backs off, then COMMIT writes the same candidate.
+    await sim.time.advance(timings.backpressureBase + 2 * timings.minCycleInterval);
+    expect(sim.es.cursors.get(C)).toBe(5);
+    expect(handled(sim.trace, C)).toHaveLength(1);
+    await sim.stop();
+  });
+
+  it('reports the positions a failing final flush could not store', async () => {
+    const sim = await start();
+    sim.handlers.set(C, recording(sim, C, 1_000));
+    sim.publish();
+    await sim.time.advance(timings.minCycleInterval + 500); // mid-way through e5
+    sim.es.fault = (_, api) => (api === 'bulk' ? 'reject' : undefined);
+    await sim.stop();
+    expect(sim.phase()).toBe('DONE');
+    expect(sim.steps[sim.steps.length - 1].event).toMatchObject({
+      unsaved: [
+        { id: C, position: 5 },
+        { id: N, position: 5 },
+      ],
+    });
+  });
+
+  it('signals a replay when another node saved past what this node handled', async () => {
+    const sim = await start();
+    sim.publish();
+    await sim.time.advance(timings.minCycleInterval);
+    sim.es.cursors.set(C, 9); // another node ran the key too
+    sim.publish(5);
+    await sim.time.advance(timings.minCycleInterval);
+    const signals = sim.steps.flatMap(({ event }) =>
+      'replays' in event ? event.replays ?? [] : []
+    );
+    expect(signals).toEqual([{ id: C, signal: 'ahead', position: 9 }]);
     await sim.stop();
   });
 
