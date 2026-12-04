@@ -389,18 +389,22 @@ describe('membershipActions', () => {
     ]);
   });
 
-  it('passes the stop signal to its requests and reports a failed heartbeat without an ack', async () => {
+  it('aborts a view read with the machine, but never a heartbeat already sent', async () => {
     const { client, actions, acks } = setup(view());
-    const { signal } = new AbortController();
-    await actions.viewRead(signal);
-    client.index.mockRejectedValue(new Error('aborted'));
-    expect(await actions.heartbeat(true)(signal)).toEqual({
-      type: 'heartbeat',
-      ok: false,
-      error: 'aborted',
-    });
-    expect(client.search.mock.calls[0][1]).toEqual({ signal });
-    expect(client.index.mock.calls[0][1]).toEqual({ signal });
+    const stop = new AbortController();
+    await actions.viewRead(stop.signal);
+    expect(client.search.mock.calls[0][1]).toEqual({ signal: stop.signal });
+    // Stopped while the heartbeat is in flight: it is answered, and its version is kept.
+    stop.abort();
+    expect(await actions.heartbeat(true)(stop.signal)).toMatchObject({ ok: true });
+    expect(client.index.mock.calls[0]).toHaveLength(1);
+    expect(acks).toEqual([{ seqNo: 3, primaryTerm: 1 }]);
+  });
+
+  it('reports a failed heartbeat without an ack', async () => {
+    const { client, actions, acks } = setup(view());
+    client.index.mockRejectedValue(new Error('429'));
+    expect(await actions.heartbeat(true)()).toEqual({ type: 'heartbeat', ok: false, error: '429' });
     expect(acks).toEqual([]);
   });
 });

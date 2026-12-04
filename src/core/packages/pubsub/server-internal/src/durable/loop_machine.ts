@@ -217,7 +217,9 @@ const committed = (
     const record = keys.get(id);
     if (!record) continue;
     keys.set(id, acknowledge(record, write, now));
-    if (outcome === 'noop' && config.keys.get(id)?.cluster) {
+    // What this node handled or reported lost was saved already: another node did it too. A
+    // position that was only scanned says nothing: any node may have stored it.
+    if (outcome === 'noop' && record.dirty && config.keys.get(id)?.cluster) {
       replays.push({ id, signal: 'noop', position });
     }
     if (outcome === 'failed') failure ??= `could not store the position of "${id}": ${error}`;

@@ -14,6 +14,7 @@ import type { PubSubEvent, PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { loggerMock, type MockedLogger } from '@kbn/logging-mocks';
 import {
   EVENTS_INDEX,
+  joinWait,
   STATE_INDEX,
   systemClock,
   type DurableTimings,
@@ -256,6 +257,13 @@ export const waitFor = async (
 
 export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Waits until nodes that have just started have joined (the join wait) and every node has seen
+ * them (a view interval and a refresh): ownership is then what rendezvous says.
+ */
+export const converge = (timings: DurableTimings = FAST_TIMINGS): Promise<void> =>
+  sleep(joinWait(timings) + timings.heartbeatInterval + timings.refreshBudget);
 
 /** Ids handled by `consumer`, in delivery order. */
 export const idsOf = (log: readonly Delivery[], consumer: string, node?: string): string[] =>

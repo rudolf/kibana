@@ -237,7 +237,10 @@ export interface KeyFailure extends Failure {
 /** A sign that another node ran the key too: counted and logged, never acted on. */
 export interface ReplaySignal {
   readonly id: string;
-  /** `noop`: a cursor write found the position saved already. `ahead`: READ found the saved position above this node's scan for a key it kept. */
+  /**
+   * `noop`: the position of what this node handled or reported lost was saved already.
+   * `ahead`: READ found the saved position above this node's scan for a key it kept.
+   */
   readonly signal: 'noop' | 'ahead';
   readonly position: number;
 }

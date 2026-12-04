@@ -11,6 +11,7 @@ import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { durableKey } from '../src/durable/constants';
 import { rendezvousScore } from '../src/durable/membership';
 import {
+  converge,
   createNode,
   deleteIndices,
   idsOf,
@@ -110,7 +111,7 @@ describe('durable pubsub ownership and failover', () => {
     const a = node({ name: 'a', subscriptions: [sub('a')] });
     const b = node({ name: 'b', subscriptions: [sub('b')] });
     await startAll(a, b);
-    await sleep(4_000); // views converge
+    await converge();
     for (const id of range(10)) await publish(a.name === owner ? b : a, id);
     await waitFor(() => idsOf(log, 'test.c', owner).length >= 5);
     const dead = owner === 'a' ? a : b;
@@ -132,7 +133,7 @@ describe('durable pubsub ownership and failover', () => {
       node({ name, subscriptions: names.map((c) => recordingSubscription(name, c, log)) });
     const [a, b, c] = ['a', 'b', 'c'].map(make);
     await startAll(a, b, c);
-    await sleep(4_000);
+    await converge();
     await publish(a, 'r1');
     await waitFor(() => names.every((n) => idsOf(log, n).includes('r1')));
     const ownerAt = (id: string) =>
@@ -144,7 +145,7 @@ describe('durable pubsub ownership and failover', () => {
 
     const d = make('d');
     await startAll(d);
-    await sleep(6_000);
+    await converge();
     await publish(a, 'r2');
     await waitFor(() => names.every((n) => idsOf(log, n).includes('r2')));
     const after = ownerAt('r2');
@@ -191,7 +192,7 @@ describe('durable pubsub ownership and failover', () => {
     b.faults.fail = (api) => api === 'search';
     const a = make('a');
     await startAll(a);
-    await sleep(4_000);
+    await converge();
     for (const id of range(20)) await publish(a, id);
     await waitFor(() => names.every((n) => new Set(idsOf(log, n)).size === 20));
     await sleep(1_000);
@@ -218,7 +219,7 @@ describe('durable pubsub ownership and failover', () => {
     const a = make('a');
     const b = make('b');
     await startAll(a, b);
-    await sleep(4_000);
+    await converge();
     const fail = (api: string) => api === 'search';
     a.faults.fail = fail;
     b.faults.fail = fail;
@@ -272,7 +273,7 @@ describe('durable pubsub ownership and failover', () => {
     const a = node({ name: 'a', subscriptions: [sub('a')] });
     const b = node({ name: 'b', subscriptions: [sub('b')] });
     await startAll(a, b);
-    await sleep(4_000);
+    await converge();
     for (const id of range(6)) await publish(a, id);
     const other = owner === 'a' ? 'b' : 'a';
     await waitFor(() => idsOf(log, 'test.c', other).includes('e0005'));
@@ -291,7 +292,7 @@ describe('durable pubsub ownership and failover', () => {
     const a = make('a');
     const b = make('b');
     await startAll(a, b);
-    await sleep(4_000);
+    await converge();
 
     const heartbeat429 = (api: string) => api === 'index';
     a.faults.fail = heartbeat429;

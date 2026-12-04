@@ -216,7 +216,9 @@ export interface MembershipDeps {
 
 /**
  * The Elasticsearch side of the machine: one search, one index write. Neither throws. The
- * requests are aborted with the machine, so that no heartbeat is written after a stop.
+ * driver starts no step once stopped, so no heartbeat is sent after a stop. A heartbeat in
+ * flight at the stop is not aborted (Elasticsearch may have applied it already): the machine
+ * ends when it has been answered, and `onAck` has its version for the leave.
  */
 export const membershipActions = ({
   client,
@@ -235,23 +237,20 @@ export const membershipActions = ({
       return { type: 'view', ok: false, error: errorMessage(error) };
     }
   },
-  heartbeat: (hasView) => async (signal) => {
+  heartbeat: (hasView) => async () => {
     const keys = hasView ? [...advertised()] : [];
     try {
-      const response = await client.index(
-        {
-          index: STATE_INDEX,
-          id: nodeId(kibanaUuid),
-          document: {
-            type: 'node',
-            keys,
-            last_seen: new Date(wall()).toISOString(),
-            kibana_version: kibanaVersion,
-          },
-          require_alias: true,
+      const response = await client.index({
+        index: STATE_INDEX,
+        id: nodeId(kibanaUuid),
+        document: {
+          type: 'node',
+          keys,
+          last_seen: new Date(wall()).toISOString(),
+          kibana_version: kibanaVersion,
         },
-        { signal }
-      );
+        require_alias: true,
+      });
       const { _seq_no: seqNo, _primary_term: primaryTerm } = response;
       onAck(seqNo !== undefined && primaryTerm !== undefined ? { seqNo, primaryTerm } : undefined);
       return { type: 'heartbeat', ok: true, at: now(), advertised: keys.length > 0 };

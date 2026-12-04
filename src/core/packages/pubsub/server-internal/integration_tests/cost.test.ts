@@ -9,6 +9,7 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import {
+  converge,
   createNode,
   deleteIndices,
   problems,
@@ -85,7 +86,7 @@ describe('durable pubsub request cost', () => {
     nodes.push(consumer, publisher);
     expect(await consumer.runtime.start()).toBe(true);
     expect(await publisher.runtime.start()).toBe(true);
-    await sleep(4_000);
+    await converge();
 
     const measure = async (label: string, act: () => Promise<void>) => {
       consumer.calls.clear();
@@ -135,7 +136,7 @@ describe('durable pubsub request cost', () => {
     );
     nodes.push(...fleet);
     for (const n of fleet) expect(await n.runtime.start()).toBe(true);
-    await sleep(4_000);
+    await converge();
 
     fleet.forEach((n) => n.calls.clear());
     const started = Date.now();

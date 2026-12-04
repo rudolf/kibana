@@ -16,7 +16,7 @@ import type {
   IndicesIndexSettings,
   MappingTypeMapping,
 } from '@elastic/elasticsearch/lib/api/types';
-import { errorMessage, EVENTS_INDEX, STATE_INDEX } from './constants';
+import { errorMessage, EVENTS_INDEX, REFRESH_INTERVAL, STATE_INDEX } from './constants';
 
 const keyword = { type: 'keyword' } as const;
 
@@ -83,7 +83,12 @@ export const indexMissing = (error: unknown): boolean =>
 const settings = (serverless: boolean): IndicesIndexSettings =>
   serverless
     ? { hidden: true }
-    : { hidden: true, number_of_shards: 1, auto_expand_replicas: '0-1', refresh_interval: '1s' };
+    : {
+        hidden: true,
+        number_of_shards: 1,
+        auto_expand_replicas: '0-1',
+        refresh_interval: `${REFRESH_INTERVAL}ms`,
+      };
 
 /** A concrete index name for a new generation: never the name of an earlier one. */
 const newIndexName = (alias: string): string => `${alias}-${randomBytes(6).toString('hex')}`;

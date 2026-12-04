@@ -491,18 +491,29 @@ describe('loopModel: per-key effects', () => {
     expect(next.event.committed).toEqual({ duration: 5 });
   });
 
-  it('COMMIT signals a replay when a cluster-scope write changed nothing', () => {
-    const state: LoopState = {
-      ...states.COMMIT,
-      keys: keysOf({ scan: scanAt(9), dirty: 'handled' }, { scan: scanAt(7), dirty: 'handled' }),
-    };
-    const next = step(
-      state,
-      committedOf({ id: C, position: 9, outcome: 'noop' }, { id: N, position: 7, outcome: 'noop' })
-    );
-    expect(next.event.replays).toEqual([{ id: C, signal: 'noop', position: 9 }]);
-    expect(next.state.keys.get(C)).toMatchObject({ knownSavedPosition: 9, dirty: undefined });
-  });
+  it.each<[KeyRecord['dirty'], boolean]>([
+    ['handled', true],
+    ['reportedLost', true],
+    // A position that was only scanned may have been stored by any node.
+    [undefined, false],
+  ])(
+    'COMMIT signals a replay when a cluster-scope write of a %s position changed nothing: %s',
+    (dirty, signalled) => {
+      const state: LoopState = {
+        ...states.COMMIT,
+        keys: keysOf({ scan: scanAt(9), dirty }, { scan: scanAt(7), dirty }),
+      };
+      const next = step(
+        state,
+        committedOf(
+          { id: C, position: 9, outcome: 'noop' },
+          { id: N, position: 7, outcome: 'noop' }
+        )
+      );
+      expect(next.event.replays).toEqual(signalled ? [{ id: C, signal: 'noop', position: 9 }] : []);
+      expect(next.state.keys.get(C)).toMatchObject({ knownSavedPosition: 9, dirty: undefined });
+    }
+  );
 
   it('the final COMMIT reports what it could not save, then ends', () => {
     const final: LoopState = { ...states.COMMIT, final: true };

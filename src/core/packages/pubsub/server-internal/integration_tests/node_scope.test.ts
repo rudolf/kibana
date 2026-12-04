@@ -11,10 +11,11 @@ import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { loggerMock } from '@kbn/logging-mocks';
 import { collectAbandonedCursors } from '../src/durable/cleanup';
-import { durableKey, STATE_INDEX, systemClock } from '../src/durable/constants';
+import { durableKey, EVENTS_INDEX, STATE_INDEX, systemClock } from '../src/durable/constants';
 import { rendezvousScore } from '../src/durable/membership';
 import { cursorId } from '../src/durable/state_store';
 import {
+  converge,
   createNode,
   deleteIndices,
   idsOf,
@@ -159,8 +160,13 @@ describe('durable pubsub node scope', () => {
     for (const id of range(5, 'old')) {
       await publish(cleaner, id, {}, { acceptedAt: new Date(Date.now() - 10 * DAY).toISOString() });
     }
-    // Cleanup deletes every event (fence passes the stuck cursor) and runs cursor GC repeatedly.
-    await sleep(4_000);
+    // Cleanup deletes every event (the fence passes the stuck cursor), once the cleaner has
+    // joined, and then runs cursor GC repeatedly.
+    await waitFor(async () => {
+      await client.indices.refresh({ index: EVENTS_INDEX });
+      return (await client.count({ index: EVENTS_INDEX })).count === 0;
+    });
+    await sleep(1_500);
     expect(await cursor(nodeCursor('test.n', 'ui'))).toBeDefined();
     failing = false;
     await waitFor(() => lost.length > 0);
@@ -215,7 +221,7 @@ describe('durable pubsub node scope', () => {
     expect(lost).toEqual([]);
   });
 
-  it('does not let a node that lost a key persist a stale in-memory advance', async () => {
+  it('lets a node that lost a key store the position it reached, never lowering a saved one', async () => {
     const log: Delivery[] = [];
     const key = durableKey('test.c', TOPIC);
     // `winner` outranks `loser` for the key, so `loser` owns it only until `winner` joins.
@@ -224,23 +230,26 @@ describe('durable pubsub node scope', () => {
     );
     const timings = { lazyPersistInterval: 600_000 };
     const sub = (label: string) => [recordingSubscription(label, 'test.c', log)];
+    const saved = async () => (await cursor(cursorId(key)))?.seq_no;
     const old = await node({ name: loser, subscriptions: sub(loser), timings });
-    await sleep(2_000);
-    // Events on another topic: the owner's in-memory position for the key advances, unpersisted.
+    await converge();
+    // Events on another topic: the owner's scan position for the key advances, unsaved.
     for (const id of range(5)) await publish(old, id, {}, { topic: 'other' });
     await sleep(2_000);
-    await node({ name: winner, subscriptions: sub(winner), timings });
-    await sleep(5_000); // the old owner sees the new one and loses the key
+    expect(await saved()).toBe(-1);
+    const next = await node({ name: winner, subscriptions: sub(winner), timings });
+    await converge(); // the old owner sees the new one and loses the key
 
-    // Any lower stored value (here set directly) must not be raised by a node that no longer runs the key.
-    await client.update({
-      index: STATE_INDEX,
-      id: cursorId(key),
-      doc: { seq_no: -1 },
-      refresh: true,
-    });
-    await old.runtime.stop(); // shutdown persists only keys the node still runs
-    expect((await cursor(cursorId(key)))?.seq_no).toBe(-1);
+    // The new owner handles events and saves their position at once.
+    for (const id of range(3)) await publish(next, id);
+    await waitFor(() => idsOf(log, 'test.c', winner).length >= 3);
+    await waitFor(async () => (await saved()) === 7);
+    // At shutdown the old node stores what it reached (4): a maximum, so nothing is lowered.
+    await old.runtime.stop();
+    expect(await saved()).toBe(7);
+    expect(idsOf(log, 'test.c')).toEqual(range(3));
+    // A position it only scanned is no sign that events were handled twice.
+    expect(problems(old).filter((line) => /overlapped/.test(line))).toEqual([]);
   });
 
   it('lets hung node-scope handlers block only their own keys, not other keys or cleanup', async () => {
@@ -257,7 +266,7 @@ describe('durable pubsub node scope', () => {
       subscriptions: [...nodeSubs, recordingSubscription(owner, 'test.c', log)],
     });
     await node({ name: other, subscriptions: [recordingSubscription(other, 'test.c', log)] });
-    await sleep(4_000);
+    await converge();
     await publish(
       nodes[0],
       'old',

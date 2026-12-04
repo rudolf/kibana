@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { DEFAULT_TIMINGS, joinWait, type DurableTimings } from './constants';
+import { DEFAULT_TIMINGS, joinWait, REFRESH_INTERVAL, type DurableTimings } from './constants';
 import {
   initialMembership,
   membershipModel,
@@ -103,6 +103,16 @@ describe('join wait', () => {
     expect(joinWait(DEFAULT_TIMINGS)).toBe(18_000);
     // Raising any of the timings it covers lengthens it: none can outgrow the handoff.
     expect(joinWait({ ...DEFAULT_TIMINGS, handlerTimeout: 30_000 })).toBe(43_000);
+  });
+
+  it('rests on budgets the configuration keeps', () => {
+    const { refreshBudget, heartbeatInterval, selfLivenessTimeout, peerLivenessTimeout } =
+      DEFAULT_TIMINGS;
+    // A heartbeat is searchable within the refresh interval the indices are created with.
+    expect(refreshBudget).toBeGreaterThanOrEqual(REFRESH_INTERVAL);
+    // A joiner is still alive, to itself and to its peers, when its wait ends.
+    expect(selfLivenessTimeout).toBeGreaterThanOrEqual(2 * heartbeatInterval);
+    expect(peerLivenessTimeout).toBeGreaterThan(selfLivenessTimeout);
   });
 });
 

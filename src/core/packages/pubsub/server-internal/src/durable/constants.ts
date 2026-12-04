@@ -12,6 +12,9 @@ export const EVENTS_INDEX = '.kibana-pubsub-events';
 export const STATE_INDEX = '.kibana-pubsub-state';
 
 /** Timings (ms). Only `retention` and `maxConcurrentHandlers` are configurable. */
+/** Refresh interval of both indices: a search sees a write within it. */
+export const REFRESH_INTERVAL = 1_000;
+
 export interface DurableTimings {
   readonly heartbeatInterval: number;
   /** Search sees a heartbeat within this of its write (the state index refresh interval). */

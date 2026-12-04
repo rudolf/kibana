@@ -93,7 +93,8 @@ const expiredPage = async (
  *
  * The pass is bound to the generation it starts with: the fence is that generation's, and the
  * checkpoint, the search and the deletes go to its concrete index, by a name no later generation
- * has. If the log is replaced meanwhile, they find no index instead of the new generation.
+ * has. If the log is replaced meanwhile, they find no index instead of the new generation
+ * (which is how a replacement is noticed: there is no separate `CleanRecheck` read).
  */
 export const runCleanup = async ({
   client,

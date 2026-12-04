@@ -10,8 +10,8 @@ Pub/sub service implementation.
   position per `kibana.uuid` (a restart that keeps `path.data` replays what it missed; positions
   are stored at most every 60s and on shutdown). No local queue: subscribers on the publishing
   node also wait for the loop (~1–2s). A poison event stalls a node-scope consumer on every node
-  until fixed or past retention. See `src/durable/` and the design "Coordination-free consumer
-  runtime" (v4, §14).
+  until fixed or past retention. See `src/durable/README.md` (vocabulary, machines and how they
+  map to the TLA+ specs) and the design "Coordination-free consumer runtime" (v4, §14).
 - Handlers are cheap side effects. Each node runs one consumption loop (`WAIT → READ → SEARCH →
   DELIVER → COMMIT`): DELIVER invokes up to `maxConcurrentHandlers` consumers in parallel and
   waits for them, starting nothing after ~1.5s; a handler times out after 5s, frees its slot, and
@@ -19,6 +19,13 @@ Pub/sub service implementation.
   that takes over a minute). So a slow handler delays other consumers on its node by at most 5s
   per round; a failing or hung one blocks only its own consumer. A DELIVER longer than 2s is
   logged with its slowest consumer. Cluster-scope positions are stored right after delivery.
+- Handoff: a cluster-scope consumer moves when a node joins or leaves. A joining node waits 18s
+  (one heartbeat interval, a refresh, a full DELIVER and its position write) before it handles
+  anything, so the previous owner has finished and stored its position; a node always stores
+  what it handled, also after losing the consumer. A rolling restart therefore handles no event
+  twice. Duplicates remain possible when a node stalls or Elasticsearch is slow: handlers must be
+  idempotent. A node that notices such an overlap logs a warning ("overlapped with another
+  node") with a running count; storing positions for longer than 2s is logged as well.
 
 Configuration: `pubsub.durable.enabled` (false), `pubsub.durable.retention` (7d; the shortest
 value on any cleaning node wins), `pubsub.durable.maxConcurrentHandlers` (5).
@@ -26,12 +33,17 @@ value on any cleaning node wins), `pubsub.durable.maxConcurrentHandlers` (5).
 Operations:
 
 - Storage is two aliases, `.kibana-pubsub-events` and `.kibana-pubsub-state`, created together on
-  first use. Every write sets `require_alias`, so nothing is auto-created. Startup does not block
+  first use, each over one index with a unique name (`<alias>-<random>`) that is the alias's
+  write index; nodes starting at once end up with one pair. Every write sets `require_alias`, so
+  nothing is auto-created. The exception is cleanup, which deletes expired events from the
+  concrete index it started with: if that index is replaced meanwhile, the deletes find nothing
+  instead of reaching the new one. Startup does not block
   Kibana: it waits for both indices to be readable and retries transient Elasticsearch errors a
   few times. If only one of the two exists, and still does after ~30s (another node may be
   creating them), durable pub/sub is disabled on the node at once (logged), without retries. If
-  an index is replaced or its history regresses, affected consumers stop with an error. Restore
-  both indices or delete both, then restart Kibana.
+  an index is replaced, goes missing, its alias points to more than one index, or its history
+  regresses, affected consumers stop with an error (they do not retry). Restore both indices or
+  delete both, then restart Kibana.
 - Node-scope positions not touched for longer than retention are deleted by cleanup (running
   nodes touch theirs at least hourly); a `kibana.uuid` returning after that starts at the newest
   event.
