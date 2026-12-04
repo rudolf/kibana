@@ -83,6 +83,11 @@ export const startupModel = (
           `Restore both "${EVENTS_INDEX}" and "${STATE_INDEX}" or delete both; ` +
           'durable pub/sub is disabled on this node.'
       );
+    case 'storage_invalid':
+      return disabled(
+        `Pubsub storage is unusable: ${outcome.reason}. ` +
+          'Durable pub/sub is disabled on this node.'
+      );
     case 'wrong_shard_count':
       return disabled(
         `Index "${EVENTS_INDEX}" has ${outcome.shards} shards; exactly 1 is required.`

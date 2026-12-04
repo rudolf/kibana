@@ -7,6 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import { randomBytes } from 'crypto';
 import type { errors as EsErrors } from '@elastic/elasticsearch';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { isRetryableEsClientError } from '@kbn/core-elasticsearch-server-utils';
@@ -48,22 +49,31 @@ const STATE_MAPPINGS: MappingTypeMapping = {
   },
 };
 
-/** The events index identity. A different `uuid` is a different log. */
-export interface LogInfo {
+/**
+ * A generation of the log (`DurableLog.tla`: log): the one index behind the events alias. Its
+ * `uuid` names it in cursors and fences; its concrete `index` name is never used again by a
+ * later generation, so a request sent to that name cannot reach another generation.
+ */
+export interface Generation {
   readonly uuid: string;
+  readonly index: string;
   readonly shards: number;
 }
 
-/** The events or state index is gone: a disaster for an operator (§13), not a transient failure. */
+/**
+ * The events or state index is gone, or its alias is not ours: a disaster for an operator
+ * (§13), not a transient failure.
+ */
 export class StorageLost extends Error {}
 
 /** HTTP status of an Elasticsearch client error, if any. */
 export const statusCode = (error: unknown): number | undefined =>
   (error as { meta?: { statusCode?: number } } | undefined)?.meta?.statusCode;
 
-const errorType = (error: unknown): string | undefined =>
-  (error as { meta?: { body?: { error?: { type?: string } } } } | undefined)?.meta?.body?.error
-    ?.type;
+const errorBody = (error: unknown): { type?: string; reason?: string } | undefined =>
+  (error as { meta?: { body?: { error?: { type?: string; reason?: string } } } } | undefined)?.meta
+    ?.body?.error;
+const errorType = (error: unknown): string | undefined => errorBody(error)?.type;
 
 /** Whether a request failed because its index (or alias) does not exist. */
 export const indexMissing = (error: unknown): boolean =>
@@ -75,10 +85,14 @@ const settings = (serverless: boolean): IndicesIndexSettings =>
     ? { hidden: true }
     : { hidden: true, number_of_shards: 1, auto_expand_replicas: '0-1', refresh_interval: '1s' };
 
-/** Concrete index behind an alias. */
-const concreteIndex = (alias: string): string => `${alias}-1`;
+/** A concrete index name for a new generation: never the name of an earlier one. */
+const newIndexName = (alias: string): string => `${alias}-${randomBytes(6).toString('hex')}`;
 
-/** Creates the concrete index together with its alias (atomic); tolerates a concurrent creator. */
+/**
+ * Creates a concrete index together with its alias, in one cluster-state update. The alias
+ * names it as its write index, and an alias has at most one: of concurrent creators exactly one
+ * succeeds and the others create nothing, which is success here.
+ */
 const createWithAlias = async (
   client: ElasticsearchClient,
   alias: string,
@@ -87,13 +101,16 @@ const createWithAlias = async (
 ): Promise<void> => {
   try {
     await client.indices.create({
-      index: concreteIndex(alias),
-      aliases: { [alias]: { is_hidden: true } },
+      index: newIndexName(alias),
+      aliases: { [alias]: { is_hidden: true, is_write_index: true } },
       mappings,
       settings: settings(serverless),
     });
   } catch (error) {
-    if (errorType(error) !== 'resource_already_exists_exception') {
+    const lostRace =
+      errorType(error) === 'illegal_state_exception' &&
+      /more than one write index/.test(errorBody(error)?.reason ?? '');
+    if (!lostRace) {
       throw error;
     }
   }
@@ -120,39 +137,42 @@ export const classifyStorage = (
   return 'incomplete';
 };
 
-/** Reads the events index UUID and shard count; `undefined` if the index does not exist. */
-export const readLogInfo = async (client: ElasticsearchClient): Promise<LogInfo | undefined> => {
+/**
+ * Reads the current generation behind the events alias. Throws `StorageLost` if there is none,
+ * or if the alias resolves to several indices: then there is no single log to read.
+ */
+export const readGeneration = async (client: ElasticsearchClient): Promise<Generation> => {
+  let response;
   try {
-    const response = await client.indices.getSettings({
+    response = await client.indices.getSettings({
       index: EVENTS_INDEX,
       name: ['index.uuid', 'index.number_of_shards'],
       flat_settings: true,
     });
-    const entries = Object.values(response);
-    if (entries.length !== 1) {
-      throw new Error(`"${EVENTS_INDEX}" must resolve to exactly one index.`);
-    }
-    const flat = (entries[0].settings ?? {}) as Record<string, unknown>;
-    return { uuid: String(flat['index.uuid']), shards: Number(flat['index.number_of_shards']) };
   } catch (error) {
     if (statusCode(error) === 404) {
-      return undefined;
+      throw new StorageLost(`index "${EVENTS_INDEX}" is missing`);
     }
     throw error;
   }
-};
-
-/** Reads the events index identity, throwing if the index is missing. */
-export const requireLogInfo = async (client: ElasticsearchClient): Promise<LogInfo> => {
-  const info = await readLogInfo(client);
-  if (!info) {
-    throw new Error(`Index "${EVENTS_INDEX}" does not exist.`);
+  const entries = Object.entries(response);
+  if (entries.length !== 1) {
+    const names = entries.map(([index]) => index).join(', ');
+    throw new StorageLost(`"${EVENTS_INDEX}" must resolve to exactly one index, not to ${names}`);
   }
-  return info;
+  const [[index, { settings: found }]] = entries;
+  const flat = (found ?? {}) as Record<string, unknown>;
+  return {
+    uuid: String(flat['index.uuid']),
+    index,
+    shards: Number(flat['index.number_of_shards']),
+  };
 };
 
 export type StorageOutcome =
   | { readonly type: 'ready'; readonly uuid: string }
+  /** The events alias is not usable as one log (it resolves to several indices, or vanished). */
+  | { readonly type: 'storage_invalid'; readonly reason: string }
   /** Lost or foreign storage: an operator restores both indices or deletes both. */
   | {
       readonly type: 'storage_incomplete';
@@ -236,31 +256,38 @@ export const ensureStorage = async ({
     if (!(await waitUntilReadable(client))) {
       return { type: 'retryable', error: `pubsub indices are not readable after ${READY_TIMEOUT}` };
     }
-    const { uuid, shards } = await requireLogInfo(client);
+    const { uuid, shards } = await readGeneration(client);
     return shards === 1 ? { type: 'ready', uuid } : { type: 'wrong_shard_count', shards };
   } catch (error) {
+    if (error instanceof StorageLost) return { type: 'storage_invalid', reason: error.message };
     return retryableOutcome(error);
   }
 };
 
 /**
- * Reads the events index global checkpoint (−1 when empty). With `after`, a long-poll that
- * resolves once the checkpoint moves past it or the timeout passes.
+ * Reads the global checkpoint (−1 when empty) of the current generation, or of the generation
+ * with the concrete `index` name. With `after`, a long-poll that resolves once the checkpoint
+ * moves past it or the timeout passes.
  */
 export const readCheckpoint = async (
   client: ElasticsearchClient,
-  poll?: { readonly after: number; readonly timeout: number; readonly signal: AbortSignal }
+  {
+    index = EVENTS_INDEX,
+    poll,
+  }: {
+    readonly index?: string;
+    readonly poll?: {
+      readonly after: number;
+      readonly timeout: number;
+      readonly signal: AbortSignal;
+    };
+  } = {}
 ): Promise<number> => {
   const response = poll
     ? await client.fleet.globalCheckpoints(
-        {
-          index: EVENTS_INDEX,
-          wait_for_advance: true,
-          checkpoints: [poll.after],
-          timeout: `${poll.timeout}ms`,
-        },
+        { index, wait_for_advance: true, checkpoints: [poll.after], timeout: `${poll.timeout}ms` },
         { signal: poll.signal, requestTimeout: poll.timeout + 10_000 }
       )
-    : await client.fleet.globalCheckpoints({ index: EVENTS_INDEX, checkpoints: [] });
+    : await client.fleet.globalCheckpoints({ index, checkpoints: [] });
   return response.global_checkpoints[0];
 };

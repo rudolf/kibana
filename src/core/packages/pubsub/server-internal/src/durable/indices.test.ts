@@ -31,9 +31,16 @@ describe('classifyStorage', () => {
 });
 
 describe('ensureStorage', () => {
-  const responseError = (statusCode: number, type = 'error') =>
+  const responseError = (statusCode: number, type = 'error', reason = '') =>
     new errors.ResponseError(
-      elasticsearchClientMock.createApiResponse({ statusCode, body: { error: { type } } })
+      elasticsearchClientMock.createApiResponse({ statusCode, body: { error: { type, reason } } })
+    );
+  /** What Elasticsearch answers a create whose alias already has a write index. */
+  const secondWriteIndex = (alias: string) =>
+    responseError(
+      500,
+      'illegal_state_exception',
+      `alias [${alias}] has more than one write index [${alias}-a,${alias}-b]`
     );
 
   /** Elasticsearch scripted in memory: which aliases exist, and what creating one does. */
@@ -42,6 +49,8 @@ describe('ensureStorage', () => {
     const es = {
       aliases: new Set(existing),
       indices: new Set<string>(),
+      /** What the events alias resolves to. */
+      generations: [`${EVENTS}-g1`],
       shards: 1,
       /** Indices whose primary is not active. */
       unreadable: new Set<string>(),
@@ -52,18 +61,20 @@ describe('ensureStorage', () => {
       es.indices.has(index)) as never);
     client.indices.create.mockImplementation((async ({ aliases }: { aliases: object }) => {
       const [alias] = Object.keys(aliases);
-      if (es.aliases.has(alias)) throw responseError(400, 'resource_already_exists_exception');
+      if (es.aliases.has(alias)) throw secondWriteIndex(alias);
       es.aliases.add(alias);
       return { acknowledged: true };
     }) as never);
     client.cluster.health.mockImplementation((async ({ index }: { index: string }) => ({
       timed_out: es.unreadable.has(index),
     })) as never);
-    client.indices.getSettings.mockImplementation((async () => ({
-      [`${EVENTS}-1`]: {
-        settings: { 'index.uuid': 'u1', 'index.number_of_shards': String(es.shards) },
-      },
-    })) as never);
+    client.indices.getSettings.mockImplementation((async () =>
+      Object.fromEntries(
+        es.generations.map((index, i) => [
+          index,
+          { settings: { 'index.uuid': `u${i + 1}`, 'index.number_of_shards': String(es.shards) } },
+        ])
+      )) as never);
     const sleep = jest.fn(async () => {});
     const ensure = () => ensureStorage({ client, serverless: false, grace: 3_000, sleep });
     return { client, es, sleep, ensure };
@@ -73,8 +84,12 @@ describe('ensureStorage', () => {
     const { client, es, ensure } = setup();
     expect(await ensure()).toEqual({ type: 'ready', uuid: 'u1' });
     expect([...es.aliases]).toEqual([STATE, EVENTS]);
+    // The alias is created with its index, as its only write index.
     expect(client.indices.create).toHaveBeenCalledWith(
-      expect.objectContaining({ index: `${EVENTS}-1`, aliases: { [EVENTS]: { is_hidden: true } } })
+      expect.objectContaining({
+        index: expect.stringMatching(/^\.kibana-pubsub-events-[0-9a-f]{12}$/),
+        aliases: { [EVENTS]: { is_hidden: true, is_write_index: true } },
+      })
     );
     // An active shard per index, not a status: a new index is yellow before its primary starts.
     expect(client.cluster.health.mock.calls).toEqual(
@@ -96,14 +111,40 @@ describe('ensureStorage', () => {
     expect(client.cluster.health).toHaveBeenCalledTimes(4);
   });
 
-  it('treats a concurrent creator as success', async () => {
+  it('names every generation it creates differently', async () => {
+    const names = new Set<string>();
+    for (let i = 0; i < 3; i++) {
+      const { client, ensure } = setup();
+      await ensure();
+      client.indices.create.mock.calls.forEach(([args]) => names.add(String(args?.index)));
+    }
+    expect(names.size).toBe(6);
+  });
+
+  it("treats a concurrent creator as success: the alias took the peer's index, not a second one", async () => {
     const { client, es, ensure } = setup();
     // A peer creates both after this node saw neither.
     client.indices.create.mockImplementationOnce(async () => {
       es.aliases.add(STATE).add(EVENTS);
-      throw responseError(400, 'resource_already_exists_exception');
+      throw secondWriteIndex(STATE);
     });
     expect(await ensure()).toEqual({ type: 'ready', uuid: 'u1' });
+    expect([...es.aliases]).toEqual([STATE, EVENTS]);
+  });
+
+  it('rejects on any other failure to create', async () => {
+    const { client, ensure } = setup();
+    client.indices.create.mockRejectedValue(responseError(500, 'illegal_state_exception', 'other'));
+    await expect(ensure()).rejects.toThrow();
+  });
+
+  it('reports an events alias that resolves to several indices: there is no single log', async () => {
+    const { es, ensure } = setup([EVENTS, STATE]);
+    es.generations.push(`${EVENTS}-g2`);
+    expect(await ensure()).toEqual({
+      type: 'storage_invalid',
+      reason: `"${EVENTS}" must resolve to exactly one index, not to ${EVENTS}-g1, ${EVENTS}-g2`,
+    });
   });
 
   it('waits for a peer that is between its two creates instead of reporting lost storage', async () => {
@@ -143,10 +184,10 @@ describe('ensureStorage', () => {
 
   it('creates at most once: storage still missing after creating is incomplete, not a loop', async () => {
     const { client, ensure } = setup();
-    // The concrete indices exist without their aliases.
-    client.indices.create.mockRejectedValue(
-      responseError(400, 'resource_already_exists_exception')
-    );
+    // Both creates lose a race, yet no alias shows up.
+    client.indices.create.mockImplementation(async ({ aliases = {} }) => {
+      throw secondWriteIndex(Object.keys(aliases)[0]);
+    });
     expect(await ensure()).toEqual({
       type: 'storage_incomplete',
       events: 'missing',

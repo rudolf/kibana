@@ -70,11 +70,25 @@ export const startEs = async (): Promise<TestEs> => {
   return { client: es.getClient(), stop: () => es.cleanup() };
 };
 
+/** The concrete indices (generations) behind a pubsub alias. */
+export const concreteIndices = async (
+  client: ElasticsearchClient,
+  alias: string
+): Promise<string[]> =>
+  Object.keys(
+    await client.indices.get({
+      index: `${alias}-*`,
+      expand_wildcards: 'all',
+      allow_no_indices: true,
+    })
+  );
+
 export const deleteIndices = async (client: ElasticsearchClient): Promise<void> => {
-  await client.indices.delete({
-    index: [`${EVENTS_INDEX}-1`, `${STATE_INDEX}-1`],
-    ignore_unavailable: true,
-  });
+  const indices = [
+    ...(await concreteIndices(client, EVENTS_INDEX)),
+    ...(await concreteIndices(client, STATE_INDEX)),
+  ];
+  if (indices.length > 0) await client.indices.delete({ index: indices });
 };
 
 /** Per-node fault injection: `killed` fails every call; `fail(api)` fails selected calls. */

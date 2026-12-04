@@ -9,8 +9,8 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
-import { CLEANUP_PAGE_SIZE, EVENTS_INDEX, STATE_INDEX, type Clock } from './constants';
-import { readCheckpoint, requireLogInfo } from './indices';
+import { CLEANUP_PAGE_SIZE, STATE_INDEX, type Clock } from './constants';
+import { indexMissing, readCheckpoint, readGeneration } from './indices';
 import { raiseFence } from './state_store';
 
 export interface CleanupOptions {
@@ -30,7 +30,7 @@ export type CleanupStop =
   | 'nothing_expired'
   /** The page ended the expired prefix. */
   | 'done'
-  /** The events index was replaced after the fence was raised; nothing more was deleted. */
+  /** The generation this pass was bound to is gone; no event of another one was deleted. */
   | 'log_replaced'
   /** Some deletes failed; the next pass retries them instead of searching again now. */
   | 'deletes_failed'
@@ -60,12 +60,40 @@ export const expiredPrefix = <T extends { readonly _source?: { readonly accepted
   return firstYoung === -1 ? [...hits] : hits.slice(0, firstYoung);
 };
 
+/** The expired leading events of the generation at `index`; `empty` if nothing was published. */
+const expiredPage = async (
+  { client, clock, retention }: Pick<CleanupOptions, 'client' | 'clock' | 'retention'>,
+  index: string
+) => {
+  const checkpoint = await readCheckpoint(client, { index });
+  if (checkpoint < 0) return 'empty' as const;
+  const response = await client.fleet.search<{ accepted_at: string }>({
+    index,
+    wait_for_checkpoints: [checkpoint],
+    allow_partial_search_results: false,
+    query: { range: { _seq_no: { lte: checkpoint } } },
+    sort: [{ _seq_no: { order: 'asc' } }],
+    size: CLEANUP_PAGE_SIZE,
+    seq_no_primary_term: true,
+    track_total_hits: false,
+    _source: ['accepted_at'],
+  });
+  if (response.timed_out || response._shards.failed > 0) {
+    throw new Error('cleanup search failed');
+  }
+  return expiredPrefix(response.hits.hits, clock.wall(), retention);
+};
+
 /**
- * Deletes the leading `_seq_no` prefix of expired events (§6), a page at a time, in a fixed order:
- * raise the fence over the page, check the log is still the one fenced, delete exact versions.
- * A crash or failure anywhere leaves at most a fence without deletes (a false history-lost
- * signal), never a delete without a fence. Concurrent cleaners are harmless: fences are maxima
- * and deletes are conditional.
+ * Deletes the leading `_seq_no` prefix of expired events (§6), a page at a time, in a fixed order
+ * (`DurableLog.tla`: CleanStart, CleanFence, CleanDelete): raise the fence over the page, then
+ * delete exact versions. A crash or failure anywhere leaves at most a fence without deletes (a
+ * false history-lost signal), never a delete without a fence. Concurrent cleaners are harmless:
+ * fences are maxima and deletes are conditional.
+ *
+ * The pass is bound to the generation it starts with: the fence is that generation's, and the
+ * checkpoint, the search and the deletes go to its concrete index, by a name no later generation
+ * has. If the log is replaced meanwhile, they find no index instead of the new generation.
  */
 export const runCleanup = async ({
   client,
@@ -77,61 +105,47 @@ export const runCleanup = async ({
   const started = clock.monotonic();
   let deleted = 0;
   const stop = (stopped: CleanupStop): CleanupResult => ({ deleted, stopped });
+  const { uuid, index } = await readGeneration(client);
+  const replaced = (): CleanupResult => {
+    logger.error(
+      `Pubsub cleanup stopped: the events index "${index}" (${uuid}) it was cleaning is gone. ` +
+        'No event of another index was deleted.'
+    );
+    return stop('log_replaced');
+  };
   while (clock.monotonic() - started < budget) {
-    const { uuid } = await requireLogInfo(client);
-    const checkpoint = await readCheckpoint(client);
-    if (checkpoint < 0) return stop('empty');
-
-    const response = await client.fleet.search<{ accepted_at: string }>({
-      index: EVENTS_INDEX,
-      wait_for_checkpoints: [checkpoint],
-      allow_partial_search_results: false,
-      query: { range: { _seq_no: { lte: checkpoint } } },
-      sort: [{ _seq_no: { order: 'asc' } }],
-      size: CLEANUP_PAGE_SIZE,
-      seq_no_primary_term: true,
-      track_total_hits: false,
-      _source: ['accepted_at'],
+    const page = await expiredPage({ client, clock, retention }, index).catch((error) => {
+      if (indexMissing(error)) return 'replaced' as const;
+      throw error;
     });
-    if (response.timed_out || response._shards.failed > 0) {
-      throw new Error('cleanup search failed');
-    }
-    const prefix = expiredPrefix(response.hits.hits, clock.wall(), retention);
-    if (prefix.length === 0) return stop('nothing_expired');
+    if (page === 'replaced') return replaced();
+    if (page === 'empty') return stop('empty');
+    if (page.length === 0) return stop('nothing_expired');
 
-    await raiseFence(client, uuid, prefix[prefix.length - 1]._seq_no as number);
-    const { uuid: current } = await requireLogInfo(client);
-    if (current !== uuid) {
-      logger.error(
-        `Pubsub cleanup stopped: the events index was replaced while cleaning (${uuid} → ${current}). ` +
-          'No event of the new index was deleted.'
-      );
-      return stop('log_replaced');
-    }
-
+    await raiseFence(client, uuid, page[page.length - 1]._seq_no as number);
     const result = await client.bulk({
-      operations: prefix.map((hit) => ({
+      operations: page.map((hit) => ({
         delete: {
-          _index: EVENTS_INDEX,
+          _index: index,
           _id: hit._id,
           if_seq_no: hit._seq_no,
           if_primary_term: hit._primary_term,
         },
       })),
     });
-    // 404 and 409: another cleaner deleted it first.
-    const failures = result.items.flatMap(({ delete: item }) =>
-      item?.error && item.status !== 404 && item.status !== 409 ? [item.error] : []
-    );
+    const errors = result.items.flatMap(({ delete: item }) => (item?.error ? [item] : []));
     deleted += result.items.filter((item) => item.delete?.result === 'deleted').length;
+    if (errors.some(({ error }) => error?.type === 'index_not_found_exception')) return replaced();
+    // 404 and 409: another cleaner deleted it first.
+    const failures = errors.filter(({ status }) => status !== 404 && status !== 409);
     if (failures.length > 0) {
+      const [{ error }] = failures;
       logger.warn(
-        `Pubsub cleanup could not delete ${failures.length} events: ` +
-          `${failures[0].reason ?? failures[0].type}`
+        `Pubsub cleanup could not delete ${failures.length} events: ${error?.reason ?? error?.type}`
       );
       return stop('deletes_failed');
     }
-    if (prefix.length < CLEANUP_PAGE_SIZE) return stop('done');
+    if (page.length < CLEANUP_PAGE_SIZE) return stop('done');
   }
   return stop('budget');
 };
@@ -173,8 +187,8 @@ export const collectAbandonedCursors = async ({
   });
   let deleted = 0;
   result.items.forEach((item) => {
-    if (!item.delete?.error) deleted++;
-    else if (item.delete.status !== 404 && item.delete.status !== 409) {
+    if (item.delete?.result === 'deleted') deleted++;
+    else if (item.delete?.error && item.delete.status !== 404 && item.delete.status !== 409) {
       logger.warn(`Pubsub cleanup could not delete a node cursor: ${item.delete.error.reason}`);
     }
   });

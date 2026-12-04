@@ -13,6 +13,7 @@ import { collectAbandonedCursors, expiredPrefix, runCleanup, type CleanupStop } 
 import { CLEANUP_PAGE_SIZE, type Clock } from './constants';
 import {
   append,
+  replaceLog,
   scriptedStore,
   unfencedDeletes,
   type Fault,
@@ -93,7 +94,7 @@ describe('runCleanup', () => {
     expect(client.bulk).toHaveBeenCalledWith({
       operations: [0, 1].map((i) => ({
         delete: {
-          _index: '.kibana-pubsub-events',
+          _index: '.kibana-pubsub-events-g1',
           _id: `e${i}`,
           if_seq_no: i,
           if_primary_term: 1,
@@ -133,21 +134,44 @@ describe('runCleanup', () => {
     });
   });
 
-  it('stops and logs, deleting nothing, when the log was replaced after the fence was written', async () => {
-    const scripted = setup('oo');
-    const { client, store } = scripted;
-    // The second identity read (after the fence) sees another index.
-    store.fault = (_, api) => {
-      if (api === 'update') store.uuid = 'u2';
-      return undefined;
-    };
-    await expect(run(scripted)).resolves.toEqual({ deleted: 0, stopped: 'log_replaced' });
-    expect(client.update).toHaveBeenCalled();
-    expect(client.bulk).not.toHaveBeenCalled();
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.stringContaining('the events index was replaced while cleaning (u1 → u2)')
-    );
-  });
+  it.each<[string, string]>([
+    ['before the checkpoint read', 'fleet.globalCheckpoints'],
+    ['before the search', 'fleet.search'],
+    ['before the fence is raised', 'update'],
+    ['after the fence is raised', 'bulk'],
+  ])(
+    'deletes nothing of a new generation when the log is replaced %s',
+    async (_, replacedBefore) => {
+      const scripted = setup('oo');
+      const { client, store } = scripted;
+      // The new generation's events match the old ones in id, sequence number and primary term.
+      let replaced = false;
+      store.fault = (__, api) => {
+        if (api === replacedBefore && !replaced) replaceLog(store, 2, OLD);
+        replaced ||= api === replacedBefore;
+        return undefined;
+      };
+      await expect(run(scripted)).resolves.toEqual({ deleted: 0, stopped: 'log_replaced' });
+      expect(remaining(store)).toEqual([0, 1]);
+      expect(store.writes.filter(({ type }) => type === 'delete')).toEqual([]);
+      // Every request after the generation was read went to its concrete index.
+      const targets = [
+        ...client.fleet.globalCheckpoints.mock.calls.map(([{ index }]) => index),
+        ...client.fleet.search.mock.calls.map(([args]) => args?.index),
+        ...client.bulk.mock.calls.flatMap(([{ operations = [] }]) =>
+          operations.map((line) => (line as { delete: { _index: string } }).delete._index)
+        ),
+      ];
+      expect(new Set(targets)).toEqual(new Set(['.kibana-pubsub-events-g1']));
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining('".kibana-pubsub-events-g1" (u1) it was cleaning is gone')
+      );
+      // The next pass is bound to the new generation and fences it before deleting.
+      store.fault = () => undefined;
+      await expect(run(scripted)).resolves.toEqual({ deleted: 2, stopped: 'done' });
+      expect(unfencedDeletes(store.writes)).toEqual([]);
+    }
+  );
 
   it('stops without searching again when deletes fail, leaving them to the next pass', async () => {
     const scripted = setup('o'.repeat(CLEANUP_PAGE_SIZE + 3));
@@ -202,7 +226,8 @@ describe('runCleanup', () => {
       'never deletes without an earlier fence, whichever call fails %s its effect',
       async (when) => {
         const calls = await callsOfACleanRun();
-        expect(calls).toBeGreaterThanOrEqual(10);
+        // The generation, then per page: checkpoint, search, fence, deletes.
+        expect(calls).toBe(9);
         for (let failing = 1; failing <= calls; failing++) {
           const scripted = setup(AGES);
           const { store } = scripted;
@@ -229,16 +254,17 @@ describe('runCleanup', () => {
         const scripted = setup(AGES);
         const { store } = scripted;
         store.fault = (call) => {
-          if (call === replacedAt) {
-            // A new index holding the same events: same ids, another primary term.
-            store.uuid = 'u2';
-            store.primaryTerm = 2;
-          }
+          // A new generation holding the same events: same ids, sequence numbers and term.
+          if (call === replacedAt) replaceLog(store, CLEANUP_PAGE_SIZE + 4, OLD);
           return undefined;
         };
         await run(scripted);
         expect(unfencedDeletes(store.writes)).toEqual([]);
-        expect(remaining(store)).toEqual(expect.arrayContaining(SURVIVORS));
+        if (replacedAt > 1) {
+          // Bound to the first generation: nothing of the new one is fenced or deleted.
+          expect(store.fences.has('u2')).toBe(false);
+          expect(store.events).toHaveLength(CLEANUP_PAGE_SIZE + 4);
+        }
       }
     });
   });
@@ -256,7 +282,11 @@ describe('collectAbandonedCursors', () => {
       },
     } as never);
     client.bulk.mockResolvedValue({
-      items: [{ delete: {} }, { delete: { status: 409, error: { type: 'conflict' } } }],
+      items: [
+        { delete: { status: 200, result: 'deleted' } },
+        { delete: { status: 409, error: { type: 'conflict' } } },
+        { delete: { status: 404, result: 'not_found' } },
+      ],
     } as never);
 
     await expect(

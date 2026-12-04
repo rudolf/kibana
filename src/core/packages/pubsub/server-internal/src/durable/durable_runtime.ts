@@ -204,10 +204,8 @@ export class DurableRuntime {
     const poll = async (signal: AbortSignal) => {
       const after = known;
       const timeout = timings.longPollTimeout;
-      const checkpoint = await readCheckpoint(
-        client,
-        after === undefined ? undefined : { after, timeout, signal }
-      );
+      const advance = after === undefined ? undefined : { after, timeout, signal };
+      const checkpoint = await readCheckpoint(client, { poll: advance });
       if (checkpoint !== known) this.wake.wake();
       known = checkpoint;
     };

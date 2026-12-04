@@ -49,6 +49,13 @@ describe('startupModel', () => {
       0,
     ],
     [
+      'an events alias that is not one log → DISABLED at once',
+      starting(),
+      ok({ type: 'storage_invalid', reason: 'must resolve to exactly one index' }),
+      { type: 'DISABLED', reason: expect.stringContaining('must resolve to exactly one index') },
+      0,
+    ],
+    [
       'wrong shard count → DISABLED at once',
       starting(),
       ok({ type: 'wrong_shard_count', shards: 2 }),
@@ -174,6 +181,7 @@ describe('startupAction', () => {
 
   it.each<StorageOutcome>([
     { type: 'storage_incomplete', events: 'missing', state: 'alias' },
+    { type: 'storage_invalid', reason: 'two indices' },
     { type: 'wrong_shard_count', shards: 3 },
     { type: 'retryable', error: '503' },
   ])('reports $type from the storage without writing cursors', async (outcome) => {

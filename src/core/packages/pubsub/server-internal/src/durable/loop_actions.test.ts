@@ -84,6 +84,16 @@ describe('loopActions.read', () => {
     });
   });
 
+  it('reports lost storage when the events alias resolves to several indices', async () => {
+    const { client, actions, keys } = setup();
+    const entry = { settings: { 'index.uuid': 'u1', 'index.number_of_shards': '1' } };
+    client.indices.getSettings.mockResolvedValue({ a: entry, b: entry } as never);
+    expect(await actions.read(keys)()).toMatchObject({
+      type: 'read',
+      storageLost: '".kibana-pubsub-events" must resolve to exactly one index, not to a, b',
+    });
+  });
+
   it('reports lost storage when the state index is gone', async () => {
     const { client, actions, keys } = setup();
     const error = { type: 'index_not_found_exception', reason: 'no such index' };

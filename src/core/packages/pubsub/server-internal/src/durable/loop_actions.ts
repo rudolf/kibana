@@ -15,7 +15,7 @@ import type {
 import type { Action, Sleep } from '@kbn/core-base-server-internal';
 import { errorMessage, EVENTS_INDEX, PAGE_SIZE } from './constants';
 import { toStoredEvent, type EventDoc } from './event_store';
-import { indexMissing, readCheckpoint, readLogInfo } from './indices';
+import { indexMissing, readCheckpoint, readGeneration, StorageLost } from './indices';
 import type { LoopActions } from './loop_machine';
 import type {
   CommitCandidate,
@@ -114,6 +114,12 @@ export const withFacts =
   };
 
 /** The ES and handler side of the consumption machine. Actions report failures as results. */
+/** No generation to compare with: the pages are not justified, and the next READ stops the keys. */
+const noGeneration = (error: unknown): undefined => {
+  if (error instanceof StorageLost) return undefined;
+  throw error;
+};
+
 export const loopActions = (deps: LoopActionDeps): LoopActions => {
   const { client, config } = deps;
   const guard = withFacts(deps.stop, deps.random);
@@ -136,13 +142,11 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
         try {
           // Always a fresh checkpoint, sampled first: the long-poll is only a wake signal.
           const checkpoint = await readCheckpoint(client);
-          const log = await readLogInfo(client);
-          if (!log) return { ...facts, storageLost: `index "${EVENTS_INDEX}" is missing` };
-          const generation = log.uuid;
+          const { uuid: generation } = await readGeneration(client);
           const { cursors, fence } = await readState(client, ids, generation);
           return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence } };
         } catch (error) {
-          // A missing index is not retried: every key stops (§13).
+          // A missing index or an alias that is not one log is not retried: every key stops (§13).
           if (indexMissing(error)) return { ...facts, storageLost: errorMessage(error) };
           throw error;
         }
@@ -165,12 +169,12 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
           (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ??
           response.docs;
         // Bracket: the pages belong to this generation and no deletion passed their start.
-        const [after, retentionFence] = await Promise.all([
-          readLogInfo(client),
+        const [generationAfter, retentionFence] = await Promise.all([
+          readGeneration(client).then(({ uuid }) => uuid, noGeneration),
           readFence(client, generation),
         ]);
         const searched = groups.map((_, i) => itemOf(items[i]));
-        return { type: 'searched', items: searched, generationAfter: after?.uuid, retentionFence };
+        return { type: 'searched', items: searched, generationAfter, retentionFence };
       }),
     deliver: (work) => guard(async () => ({ type: 'delivered', ...(await deps.deliver(work)) })),
     commit: (keys, final) =>

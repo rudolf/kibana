@@ -10,10 +10,11 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { durableKey, EVENTS_INDEX, STATE_INDEX } from '../src/durable/constants';
-import { readLogInfo } from '../src/durable/indices';
+import { readGeneration } from '../src/durable/indices';
 import { cursorId, fenceId } from '../src/durable/state_store';
 import {
   createNode,
+  concreteIndices,
   deleteIndices,
   idsOf,
   problems,
@@ -78,9 +79,9 @@ describe('durable pubsub history loss', () => {
   };
 
   const fenceOf = async (): Promise<number> => {
-    const info = await readLogInfo(client);
+    const { uuid } = await readGeneration(client);
     const doc = await client.get<{ seq_no: number }>(
-      { index: STATE_INDEX, id: fenceId(info?.uuid ?? '') },
+      { index: STATE_INDEX, id: fenceId(uuid) },
       { ignore: [404] }
     );
     return doc._source?.seq_no ?? -1;
@@ -184,12 +185,14 @@ describe('durable pubsub history loss', () => {
     );
     // Each node waited for the indices to be readable: none failed on them and had to retry.
     expect(started.flatMap(problems)).toEqual([]);
-    const { [`${EVENTS_INDEX}-1`]: events, ...others } = await client.indices.get({
-      index: `${EVENTS_INDEX}*`,
-      expand_wildcards: 'all',
-    });
-    expect(Object.keys(events.aliases ?? {})).toEqual([EVENTS_INDEX]);
-    expect(others).toEqual({});
+    // The racing creators converged on one generation: one index per alias, and it is the
+    // alias's write index.
+    for (const alias of [EVENTS_INDEX, STATE_INDEX]) {
+      const indices = await client.indices.get({ index: `${alias}-*`, expand_wildcards: 'all' });
+      expect(Object.values(indices).map(({ aliases }) => aliases)).toEqual([
+        { [alias]: { is_hidden: true, is_write_index: true } },
+      ]);
+    }
     await publish(started[0], 'e0');
     await waitFor(() => idsOf(log, 'test.c').includes('e0'));
   });
@@ -201,7 +204,7 @@ describe('durable pubsub history loss', () => {
     'disables durable on a node that finds only part of the storage (%s index lost)',
     async (_, alias) => {
       await node({ name: 'first', subscriptions: [] });
-      await client.indices.delete({ index: `${alias}-1` });
+      await client.indices.delete({ index: await concreteIndices(client, alias) });
       const second = createNode({ name: 'second', client, subscriptions: [], timings: {} });
       nodes.push(second);
       expect(await second.runtime.start()).toBe(false);

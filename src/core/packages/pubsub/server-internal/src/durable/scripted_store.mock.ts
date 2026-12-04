@@ -22,8 +22,9 @@ export type StoreWrite =
 export type Fault = 'before' | 'after' | 'reject' | undefined;
 
 export interface ScriptedStore {
-  /** The current events index; a different `uuid` is a different log. */
+  /** The current generation of the log: its `uuid`, and its concrete index name. */
   uuid: string;
+  index: string;
   primaryTerm: number;
   checkpoint: number;
   events: StoredEvent[];
@@ -46,6 +47,7 @@ export interface ScriptedStore {
 export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) => {
   const store: ScriptedStore = {
     uuid: 'u1',
+    index: `${EVENTS_INDEX}-g1`,
     primaryTerm: 1,
     checkpoint: -1,
     events: [],
@@ -72,19 +74,28 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
   const client = elasticsearchClientMock.createElasticsearchClient();
   client.indices.getSettings.mockImplementation(
     call('indices.getSettings', () => ({
-      [`${EVENTS_INDEX}-1`]: {
+      [store.index]: {
         settings: { 'index.uuid': store.uuid, 'index.number_of_shards': '1' },
       },
     })) as never
   );
+  const missing = { type: 'index_not_found_exception', reason: 'no such index' };
+  /** A request reaches the current generation by the alias or by its own concrete name only. */
+  const resolve = ({ index }: { index: string }): void => {
+    if (index === EVENTS_INDEX || index === store.index) return;
+    throw Object.assign(new Error(missing.reason), {
+      meta: { statusCode: 404, body: { error: missing } },
+    });
+  };
   client.fleet.globalCheckpoints.mockImplementation(
-    call('fleet.globalCheckpoints', () => ({
-      global_checkpoints: [store.checkpoint],
-      timed_out: false,
-    })) as never
+    call('fleet.globalCheckpoints', (args: { index: string }) => {
+      resolve(args);
+      return { global_checkpoints: [store.checkpoint], timed_out: false };
+    }) as never
   );
   client.fleet.search.mockImplementation(
-    call('fleet.search', ({ size }: { size: number }) => ({
+    call('fleet.search', ({ size, index }: { size: number; index: string }) => ({
+      resolved: resolve({ index }),
       timed_out: false,
       _shards: { failed: 0 },
       hits: {
@@ -112,7 +123,7 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
   );
 
   interface BulkLine {
-    delete?: { _id: string; if_seq_no: number; if_primary_term: number };
+    delete?: { _index: string; _id: string; if_seq_no: number; if_primary_term: number };
     update?: { _id: string };
     script?: { params: { seq_no: number } };
   }
@@ -121,9 +132,11 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
       const items: object[] = [];
       operations.forEach((line, i) => {
         if (line.delete) {
-          const { _id: id, if_seq_no: seqNo, if_primary_term: term } = line.delete;
+          const { _index, _id: id, if_seq_no: seqNo, if_primary_term: term } = line.delete;
           const found = store.events.find((event) => event.id === id);
-          if (fault === 'reject') {
+          if (_index !== EVENTS_INDEX && _index !== store.index) {
+            items.push({ delete: { status: 404, error: missing } });
+          } else if (fault === 'reject') {
             const error = { type: 'es_rejected_execution_exception', reason: 'rejected' };
             items.push({ delete: { status: 429, error } });
           } else if (!found) {
@@ -155,6 +168,19 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
     }) as never
   );
   return { store, client };
+};
+
+/**
+ * Replaces the log with a new generation holding `count` events. They reuse the ids, sequence
+ * numbers and primary term of the old generation's first events: only the index tells them apart.
+ */
+export const replaceLog = (store: ScriptedStore, count: number, acceptedAt: string): void => {
+  const generation = Number(store.uuid.slice(1)) + 1;
+  store.uuid = `u${generation}`;
+  store.index = `${EVENTS_INDEX}-g${generation}`;
+  store.events = [];
+  store.checkpoint = -1;
+  append(store, count, acceptedAt);
 };
 
 /** Appends `count` events accepted at `acceptedAt` to the log and advances the checkpoint. */
