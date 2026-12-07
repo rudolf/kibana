@@ -41,7 +41,6 @@ export interface LoopActionDeps {
   /** Aborted at shutdown: waits end, results carry `stopping`. */
   readonly stop: AbortSignal;
   readonly now: () => number;
-  readonly wall: () => number;
   readonly random: () => number;
   /** Cluster-scope keys this node is admitted for now (membership's `owns`). */
   readonly admitted: () => ReadonlySet<string>;
@@ -53,19 +52,17 @@ export interface LoopActionDeps {
 }
 
 /**
- * Submits the candidates (node scope with `touched_at`) and resolves with each write as
- * Elasticsearch acknowledged it (`DurableLog.tla`: Submit, CursorApply, CursorAck).
+ * Submits the candidates and resolves with each write as Elasticsearch acknowledged it
+ * (`DurableLog.tla`: Submit, CursorApply, CursorAck).
  */
 export const submitPositions = async (
   client: ElasticsearchClient,
-  candidates: readonly CommitCandidate[],
-  touchedAt: string
+  candidates: readonly CommitCandidate[]
 ): Promise<CursorWrite[]> => {
-  const positions = candidates.map(({ id, node, generation, position }) => ({
+  const positions = candidates.map(({ id, generation, position }) => ({
     key: id,
     uuid: generation,
     seqNo: position,
-    touchedAt: node ? touchedAt : undefined,
   }));
   const outcomes = await advanceCursors(client, positions);
   return candidates.map(({ id, position }, i) => ({ id, position, ...outcomes[i] }));
@@ -143,7 +140,9 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
           // Always a fresh checkpoint, sampled first: the long-poll is only a wake signal.
           const checkpoint = await readCheckpoint(client);
           const { uuid: generation } = await readGeneration(client);
-          const { cursors, fence } = await readState(client, ids, generation);
+          // Only cluster scope has cursors; the fence is read for every key.
+          const saved = ids.filter((id) => config.keys.get(id)?.cluster);
+          const { cursors, fence } = await readState(client, saved, generation);
           return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence } };
         } catch (error) {
           // A missing index or an alias that is not one log is not retried: every key stops (§13).
@@ -181,9 +180,7 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
       guard(async () => {
         const started = deps.now();
         const candidates = planCommit(keys, config, started, final);
-        const touchedAt = new Date(deps.wall()).toISOString();
-        const writes =
-          candidates.length > 0 ? await submitPositions(client, candidates, touchedAt) : [];
+        const writes = candidates.length > 0 ? await submitPositions(client, candidates) : [];
         return { type: 'committed', writes, duration: deps.now() - started };
       }),
   };

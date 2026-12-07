@@ -101,7 +101,7 @@ export const TUNING = Object.freeze({
   minCycleInterval: REFRESH_INTERVAL,
   /** A key unsettled for `handlerTimeout + hungGrace` is no longer advertised: it moves on. */
   hungGrace: 60_000,
-  /** Node-scope and scanned-only positions are stored at most this often: bounds the writes. */
+  /** A position that only scanned past other topics is stored at most this often. */
   lazyPersistInterval: 60_000,
   /** Backoff of a failing handler: slow enough not to hammer, capped to recover in minutes. */
   retryBase: 5_000,
@@ -111,11 +111,6 @@ export const TUNING = Object.freeze({
   backpressureCap: 60_000,
   /** A position above the checkpoint for longer (a primary failover is brief) stops the key. */
   failoverGrace: 60_000,
-  /**
-   * Node-scope cursors are touched this often, so cleanup can tell abandoned ones; never less
-   * often than a quarter of the retention (`touchIntervalFor`).
-   */
-  touchInterval: 3600_000,
   /** A key failing or hung this long without progress is logged, again after each interval. */
   noProgressWarning: 30 * 60_000,
   /** Retention cleanup runs this often, for at most its budget. */
@@ -173,13 +168,6 @@ export const timingsFor = (
 };
 
 export const DEFAULT_TIMINGS: DurableTimings = timingsFor();
-
-/**
- * How often node-scope cursors are touched: at least four times per retention, so cleanup, which
- * collects cursors untouched for longer than the retention, never takes a live one.
- */
-export const touchIntervalFor = ({ touchInterval }: DurableTimings, retention: number): number =>
-  Math.min(touchInterval, Math.floor(retention / 4));
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;

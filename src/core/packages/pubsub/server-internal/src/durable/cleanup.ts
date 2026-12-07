@@ -9,7 +9,7 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
-import { CLEANUP_PAGE_SIZE, STATE_INDEX, type Clock } from './constants';
+import { CLEANUP_PAGE_SIZE, type Clock } from './constants';
 import { indexMissing, readCheckpoint, readGeneration } from './indices';
 import { raiseFence } from './state_store';
 
@@ -149,49 +149,4 @@ export const runCleanup = async ({
     if (page.length < CLEANUP_PAGE_SIZE) return stop('done');
   }
   return stop('budget');
-};
-
-/**
- * §6 step 6 (v4): deletes node-scope cursors whose own `touched_at` is older than retention. Live
- * nodes touch their cursors at start, on every lazy persist and at least hourly; the delete is
- * conditional on the version read, so a node that touches in between keeps its cursor.
- * Resolves with the number of cursors deleted.
- */
-export const collectAbandonedCursors = async ({
-  client,
-  logger,
-  clock,
-  retention,
-}: Omit<CleanupOptions, 'budget'>): Promise<number> => {
-  const response = await client.search({
-    index: STATE_INDEX,
-    query: {
-      bool: {
-        filter: [
-          { term: { type: 'cursor' } },
-          { exists: { field: 'node' } },
-          { range: { touched_at: { lt: new Date(clock.wall() - retention).toISOString() } } },
-        ],
-      },
-    },
-    size: 10_000,
-    seq_no_primary_term: true,
-    _source: false,
-  });
-  const { hits } = response.hits;
-  if (hits.length === 0) return 0;
-
-  const result = await client.bulk({
-    operations: hits.map(({ _id, _seq_no, _primary_term }) => ({
-      delete: { _index: STATE_INDEX, _id, if_seq_no: _seq_no, if_primary_term: _primary_term },
-    })),
-  });
-  let deleted = 0;
-  result.items.forEach((item) => {
-    if (item.delete?.result === 'deleted') deleted++;
-    else if (item.delete?.error && item.delete.status !== 404 && item.delete.status !== 409) {
-      logger.warn(`Pubsub cleanup could not delete a node cursor: ${item.delete.error.reason}`);
-    }
-  });
-  return deleted;
 };

@@ -18,7 +18,6 @@ import {
   REFRESH_INTERVAL,
   SLOW_COMMIT_WARNING,
   timingsFor,
-  touchIntervalFor,
   TUNING,
   type DurableTimings,
   type TimingKnobs,
@@ -150,12 +149,6 @@ describe('timingsFor', () => {
       peerLivenessTimeout: 12_000,
       joinWait: 4_000 + REFRESH_BUDGET + DRAIN_BUDGET + 1_000 + COMMIT_MARGIN + HANDOFF_SLACK,
     });
-  });
-
-  it('touches node-scope cursors at least four times per retention', () => {
-    expect(touchIntervalFor(DEFAULT_TIMINGS, 7 * 24 * 3600_000)).toBe(TUNING.touchInterval);
-    expect(touchIntervalFor(DEFAULT_TIMINGS, 3600_000)).toBe(900_000);
-    expect(touchIntervalFor(DEFAULT_TIMINGS, 60_000)).toBe(15_000);
   });
 
   it('lets tuning be scaled, never what is derived', () => {

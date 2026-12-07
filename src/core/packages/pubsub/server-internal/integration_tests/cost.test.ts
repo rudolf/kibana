@@ -121,8 +121,7 @@ describe('durable pubsub request cost', () => {
 
   it('measures node-scope cost with 20 nodes x 5 node-scope consumers', async () => {
     const log: Delivery[] = [];
-    // Production lazy-persist interval: node-scope positions are written only on it or on shutdown.
-    const tuning = { lazyPersistInterval: 60_000, cleanupInterval: 600_000 };
+    const tuning = { cleanupInterval: 600_000 };
     const fleet = Array.from({ length: 20 }, (_, n) =>
       createNode({
         name: `node${n}`,
@@ -156,11 +155,11 @@ describe('durable pubsub request cost', () => {
     );
     expect(writes).toBe(0);
 
-    // Shutdown stores every node's position once.
+    // Node-scope positions are in memory: shutdown stores nothing either.
     fleet.forEach((n) => n.calls.clear());
     await Promise.all(fleet.map((n) => n.runtime.stop()));
     nodes = nodes.filter((n) => !fleet.includes(n));
     results.push(`20 nodes x 5 node-scope consumers, shutdown: cursor writes ${sum('bulk')}`);
-    expect(sum('bulk')).toBe(20);
+    expect(sum('bulk')).toBe(0);
   });
 });

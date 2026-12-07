@@ -21,6 +21,10 @@ import type { CursorDoc } from './state_store';
  * below which events may be deleted; the saved position is the cursor document; the scan
  * position is how far this node has handled or scanned, in memory; a commit candidate is a scan
  * position to write; being `admitted` is a local predicate that gates new work, not a lock.
+ *
+ * Node scope has no saved position. Its scan position starts at the checkpoint the node started
+ * with and is all there is: it is validated like a cursor, never written, and gone with the
+ * process.
  */
 export type KeyStatus =
   | { readonly type: 'READY' }
@@ -35,14 +39,16 @@ export type KeyStatus =
 export interface KeyRecord {
   /** Handled or scanned through, in memory, in this generation. */
   readonly scan?: { readonly generation: string; readonly position: number };
-  /** The saved position as this node last read or wrote it, and when it last wrote it. */
+  /**
+   * Cluster scope: the saved position as this node last read or wrote it, and when it last
+   * wrote it.
+   */
   readonly knownSavedPosition: number;
   readonly knownSavedAt: number;
   /**
-   * The scan position holds progress that is not saved yet: events were `handled` (cluster scope
-   * stores them at the next COMMIT, node scope lazily), or a history loss was `reportedLost`
-   * (stored at the next COMMIT in both scopes). A scan that only moved over other topics is not
-   * dirty and is stored lazily.
+   * Cluster scope: the scan position holds progress that is not saved yet, because events were
+   * `handled` or a history loss was `reportedLost`. It is stored at the next COMMIT. A scan
+   * that only moved over other topics is not dirty and is stored lazily.
    */
   readonly dirty?: 'handled' | 'reportedLost';
   /** Cluster scope: this node was admitted for the key at its last READ. */
@@ -59,7 +65,10 @@ export type Keys = ReadonlyMap<string, KeyRecord>;
 export interface KeyInfo {
   readonly id: string;
   readonly topic: string;
-  /** Cluster scope: new work only while admitted, stored right after delivery. Node scope: always, lazily. */
+  /**
+   * Cluster scope: new work only while admitted; positions are saved. Node scope: always
+   * admitted; the position is in memory only.
+   */
   readonly cluster: boolean;
 }
 
@@ -131,12 +140,11 @@ export type Outcome =
   /** The head event or the history-loss hook failed: nothing earned. */
   | { readonly type: 'failed'; readonly id: string; readonly failure: Failure };
 
-/** A scan position to write to its cursor (`node`: node scope, written with `touched_at`). */
+/** A cluster-scope scan position to write to its cursor. */
 export interface CommitCandidate {
   readonly id: string;
   readonly generation: string;
   readonly position: number;
-  readonly node: boolean;
 }
 
 /**

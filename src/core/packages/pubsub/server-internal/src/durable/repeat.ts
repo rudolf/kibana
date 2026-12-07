@@ -19,8 +19,8 @@ export interface RepeatOptions {
 }
 
 /**
- * Runs `task` repeatedly, each run after `delay`, until `signal` aborts. Used for cleanup, the
- * node-scope touch and the checkpoint long-poll: loops with nothing to decide need no machine.
+ * Runs `task` repeatedly, each run after `delay`, until `signal` aborts. Used for cleanup and
+ * the checkpoint long-poll: loops with nothing to decide need no machine.
  */
 export const repeat = async (
   task: (signal: AbortSignal) => Promise<void>,

@@ -36,11 +36,14 @@ const ok = (outcome: StartupResult['outcome'], sample = 0.5): ActionResult<Start
   completedAt: 0,
 });
 const retryable = { type: 'retryable', error: '503' } as const;
+const start = { generation: 'u1', checkpoint: 7 };
+const ready = { type: 'ready', start } as const;
+const active: StartupState = { type: 'ACTIVE', start };
 
 describe('startupModel', () => {
   it.each<[string, StartupState, ActionResult<StartupResult>, Partial<StartupState>, number]>([
-    ['ready → ACTIVE', starting(), ok({ type: 'ready' }), { type: 'ACTIVE' }, 0],
-    ['ready after failures → ACTIVE', starting(2), ok({ type: 'ready' }), { type: 'ACTIVE' }, 0],
+    ['ready → ACTIVE, with where the log stood', starting(), ok(ready), active, 0],
+    ['ready after failures → ACTIVE', starting(2), ok(ready), active, 0],
     [
       'unusable storage → DISABLED at once, with its reason',
       starting(),
@@ -83,7 +86,7 @@ describe('startupModel', () => {
   });
 
   it('rejects a result once startup has ended', () => {
-    expect(() => startupModel(MAX, { type: 'ACTIVE' }, ok({ type: 'ready' }))).toThrow(
+    expect(() => startupModel(MAX, active, ok(ready))).toThrow(
       'unexpected startup result in ACTIVE'
     );
   });
@@ -99,8 +102,8 @@ describe('startupMachine', () => {
   };
 
   it('retries transient failures and ends ACTIVE, acting no further', async () => {
-    expect(await states([retryable, retryable, { type: 'ready' }])).toEqual({
-      seen: [starting(), starting(1), starting(2), { type: 'ACTIVE' }],
+    expect(await states([retryable, retryable, ready])).toEqual({
+      seen: [starting(), starting(1), starting(2), active],
       attempts: 3,
       elapsed: 2_000,
     });
@@ -123,9 +126,6 @@ describe('startupAction', () => {
     client: elasticsearchClientMock.createElasticsearchClient(),
     serverless: false,
     clusterKeys: ['p.c:orders'],
-    nodeKeys: ['p.n:orders:me'],
-    node: 'me',
-    wall: () => 0,
     random: () => 0.25,
     sleep: async () => {},
     storageGrace: 5_000,
@@ -139,19 +139,17 @@ describe('startupAction', () => {
     jest.mocked(ensureCursor).mockReset().mockResolvedValue();
   });
 
-  it('ensures the storage, then every cursor at the checkpoint; node-scope ones are touched', async () => {
-    expect(await startupAction(deps())()).toEqual({ outcome: { type: 'ready' }, sample: 0.25 });
+  it('ensures the storage, then the cluster-scope cursors at the checkpoint, and reports where the log stood', async () => {
+    expect(await startupAction(deps())()).toEqual({ outcome: ready, sample: 0.25 });
     expect(ensureStorage).toHaveBeenCalledWith(expect.objectContaining({ grace: 5_000 }));
     expect(jest.mocked(ensureCursor).mock.calls.map(([, position]) => position)).toEqual([
       { key: 'p.c:orders', uuid: 'u1', seqNo: 7 },
-      {
-        key: 'p.n:orders:me',
-        node: 'me',
-        uuid: 'u1',
-        seqNo: 7,
-        touchedAt: '1970-01-01T00:00:00.000Z',
-      },
     ]);
+  });
+
+  it('writes no cursor on a node without cluster-scope subscriptions in the cluster', async () => {
+    expect(await startupAction({ ...deps(), clusterKeys: [] })()).toMatchObject({ outcome: ready });
+    expect(ensureCursor).not.toHaveBeenCalled();
   });
 
   it.each<StorageOutcome>([

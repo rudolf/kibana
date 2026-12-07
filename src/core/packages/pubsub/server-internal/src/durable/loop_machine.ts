@@ -31,6 +31,7 @@ import {
   isStuck,
   planCommit,
   planPages,
+  savedPosition,
   settle,
   unfinished,
   validate,
@@ -117,8 +118,8 @@ const read = (
       stopped.push({ id, reason: storageLost });
       record = stop(record, storageLost);
     } else if (reads && admitRead(info, record, admitted, at)) {
-      const cursor = reads.cursors.get(id);
-      if (cursor?.index_uuid === reads.generation) {
+      const cursor = savedPosition(info, record, reads.cursors);
+      if (info.cluster && cursor?.index_uuid === reads.generation) {
         const { scan } = record;
         // Another node saved past what this node handled or scanned, for a key it kept.
         if (kept && scan?.generation === reads.generation && cursor.seq_no > scan.position) {

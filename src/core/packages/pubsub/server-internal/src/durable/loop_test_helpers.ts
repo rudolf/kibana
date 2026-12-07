@@ -17,7 +17,7 @@ import type { CursorDoc } from './state_store';
 export const timings = DEFAULT_TIMINGS;
 /** A cluster-scope key and a node-scope key on topic `orders`. */
 export const C = 'p.c:orders';
-export const N = 'p.n:orders:me';
+export const N = 'p.n:orders';
 export const config: LoopConfig = {
   keys: new Map([
     [C, { id: C, topic: 'orders', cluster: true }],
@@ -50,10 +50,8 @@ export const cursor = (seqNo: number, uuid = 'u1'): CursorDoc => ({
 export const reads = (overrides: Partial<Reads> = {}): Reads => ({
   checkpoint: 10,
   generation: 'u1',
-  cursors: new Map([
-    [C, cursor(4)],
-    [N, cursor(4)],
-  ]),
+  // Only the cluster-scope key has a cursor.
+  cursors: new Map([[C, cursor(4)]]),
   retentionFence: -1,
   ...overrides,
 });

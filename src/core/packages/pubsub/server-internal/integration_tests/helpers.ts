@@ -48,7 +48,6 @@ export const FAST_TUNING: Tuning = {
   backpressureBase: 100,
   backpressureCap: 1_000,
   failoverGrace: 1_000,
-  touchInterval: 600_000,
   noProgressWarning: 60_000,
   cleanupInterval: 300,
   cleanupBudget: 2_000,

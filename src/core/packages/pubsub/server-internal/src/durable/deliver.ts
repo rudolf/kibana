@@ -27,11 +27,9 @@ export type DeliveryHandler = (
 
 /** A durable-topic subscription on this node. */
 export interface KeySpec {
-  /** `<consumer>:<topic>` (cluster scope) or `<consumer>:<topic>:<kibana.uuid>` (node scope); the cursor id suffix. */
+  /** `<consumer>:<topic>`; for cluster scope also the cursor id suffix. */
   readonly key: string;
   readonly scope: PubSubScope;
-  /** Node scope: this node's `kibana.uuid`, stored on the cursor. */
-  readonly node?: string;
   readonly topic: string;
   readonly consumer: string;
   readonly handler: DeliveryHandler;

@@ -31,7 +31,7 @@ const setup = () => {
     _source: { type: 'cursor', index_uuid: 'u1', seq_no: seqNo },
   });
   client.mget.mockResolvedValue({
-    docs: [{ found: true, _source: { type: 'fence', seq_no: 2 } }, found(4), found(5)],
+    docs: [{ found: true, _source: { type: 'fence', seq_no: 2 } }, found(4)],
   } as never);
   let now = 0;
   const actions = loopActions({
@@ -41,7 +41,6 @@ const setup = () => {
     sleep: async () => {},
     stop: new AbortController().signal,
     now: () => (now += 700),
-    wall: () => 0,
     random: () => 0.5,
     admitted: () => OWNED,
     settled: () => new Set(),
@@ -49,7 +48,7 @@ const setup = () => {
   });
   const keys = new Map([
     [C, record({ scan: scanAt(9), dirty: 'handled' })],
-    [N, record()],
+    [N, record({ scan: scanAt(5) })],
   ]);
   return { client, actions, keys };
 };
@@ -108,6 +107,30 @@ describe('loopActions.read', () => {
     const { client, actions, keys } = setup();
     client.fleet.globalCheckpoints.mockRejectedValue(responseError(503, 'unavailable'));
     expect(await actions.read(keys)()).toMatchObject({ type: 'failed' });
+  });
+});
+
+describe('loopActions.read, node scope', () => {
+  it('reads a cursor for the cluster-scope key only; the fence serves both', async () => {
+    const { client, actions, keys } = setup();
+    const result = await actions.read(keys)();
+    expect(client.mget).toHaveBeenCalledWith({
+      index: '.kibana-pubsub-state',
+      ids: ['fence:u1', `cursor:${C}`],
+    });
+    expect(result).toMatchObject({ reads: { cursors: new Map([[C, expect.anything()]]) } });
+  });
+
+  it('still reads the checkpoint, the generation and the fence when only node scope is readable', async () => {
+    const { client, actions } = setup();
+    client.mget.mockResolvedValue({
+      docs: [{ found: true, _source: { type: 'fence', seq_no: 2 } }],
+    } as never);
+    const keys = new Map([[N, record({ scan: scanAt(5) })]]);
+    expect(await actions.read(keys)()).toMatchObject({
+      reads: { checkpoint: 10, generation: 'u1', retentionFence: 2, cursors: new Map() },
+    });
+    expect(client.mget).toHaveBeenCalledWith({ index: '.kibana-pubsub-state', ids: ['fence:u1'] });
   });
 });
 

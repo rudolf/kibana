@@ -8,7 +8,16 @@
  */
 
 import { loopMachine, loopModel, type LoopActions } from './loop_machine';
-import type { CursorWrite, KeyRecord, LoopOutput, LoopResult, LoopState, Work } from './loop_model';
+import type {
+  CursorWrite,
+  KeyRecord,
+  LoopOutput,
+  LoopResult,
+  LoopState,
+  Outcome,
+  Work,
+} from './loop_model';
+import { planCommit } from './loop_rules';
 import {
   C,
   config,
@@ -27,7 +36,8 @@ const NOW = 100_000;
 const keysOf = (c: Partial<KeyRecord> = {}, n: Partial<KeyRecord> = {}) =>
   new Map([
     [C, record(c)],
-    [N, record(n)],
+    // The node-scope key has no cursor: it starts at a position in memory.
+    [N, record({ scan: scanAt(4), ...n })],
   ]);
 const base = { keys: keysOf(), errors: 0 };
 const result = (output: LoopOutput, stopping = false): LoopResult => ({
@@ -375,7 +385,7 @@ describe('loopModel: per-key effects', () => {
   it('READ stops a key whose cursor is missing, reports it, and drops its scan for good', () => {
     const keys = keysOf({ scan: scanAt(9), dirty: 'handled' });
     const state = { ...states.READ, keys };
-    const next = step(state, readOf(reads({ cursors: new Map([[N, cursor(4)]]) })));
+    const next = step(state, readOf(reads({ cursors: new Map() })));
     expect(next.state.keys.get(C)).toMatchObject({
       status: { type: 'STOPPED' },
       scan: undefined,
@@ -430,16 +440,54 @@ describe('loopModel: per-key effects', () => {
     ).toEqual([]);
   });
 
+  it.each<[string, Partial<KeyRecord>, Partial<ReturnType<typeof reads>>, object]>([
+    [
+      'reads on from its scan position',
+      { scan: scanAt(7) },
+      {},
+      { status: { type: 'READY' }, scan: scanAt(7) },
+    ],
+    [
+      'stops when the log was replaced',
+      { scan: scanAt(7, 'u0') },
+      {},
+      { status: { type: 'STOPPED' }, scan: undefined },
+    ],
+    [
+      'waits when its position is above the checkpoint',
+      { scan: scanAt(7) },
+      { checkpoint: 5 },
+      { status: { type: 'AHEAD', since: NOW }, scan: scanAt(7) },
+    ],
+  ])('READ validates a node-scope key against its own position: %s', (_, n, r, expected) => {
+    const next = step({ ...states.READ, keys: keysOf({}, n) }, readOf(reads(r), NONE));
+    expect(next.state.keys.get(N)).toMatchObject(expected);
+    // Nothing about a node-scope key is a saved position.
+    expect(next.state.keys.get(N)?.knownSavedPosition).toBe(-1);
+  });
+
+  it('a node-scope key that reported a loss continues after the fence and has nothing to commit', () => {
+    const lost: Work = {
+      kind: 'lost',
+      id: N,
+      generation: 'u1',
+      lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
+    };
+    const delivering: LoopState = { ...states.DELIVER, work: [lost] };
+    const outcomes: Outcome[] = [{ type: 'reportedLost', id: N, recoveryTarget: 6 }];
+    const next = step(delivering, { type: 'delivered', outcomes, duration: 1 });
+    expect(next.state).toMatchObject({ phase: 'COMMIT', more: true });
+    expect(next.state.keys.get(N)?.scan).toEqual(scanAt(6));
+    expect(planCommit(next.state.keys, config, NOW, true)).toEqual([]);
+  });
+
   it('READ records the saved position it read', () => {
     expect(
       keyAfter(
         states.READ,
         readOf(
           reads({
-            cursors: new Map([
-              [C, cursor(6)],
-              [N, cursor(4)],
-            ]),
+            cursors: new Map([[C, cursor(6)]]),
           })
         )
       )
@@ -521,7 +569,7 @@ describe('loopModel: per-key effects', () => {
       final,
       committedOf({ id: C, position: 9, outcome: 'failed', error: '429' })
     );
-    const candidate = { id: C, generation: 'u1', position: 9, node: false };
+    const candidate = { id: C, generation: 'u1', position: 9 };
     expect(failedWrite).toMatchObject({
       state: { phase: 'DONE' },
       event: { unsaved: [candidate] },

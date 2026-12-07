@@ -17,11 +17,10 @@ import {
   errorMessage,
   SLOW_COMMIT_WARNING,
   SLOW_DELIVER_WARNING,
-  touchIntervalFor,
   type Clock,
   type DurableTimings,
 } from './constants';
-import { collectAbandonedCursors, runCleanup } from './cleanup';
+import { runCleanup } from './cleanup';
 import { deliver, deliverLimits, type DeliveryHandler, type KeySpec } from './deliver';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
@@ -39,8 +38,7 @@ import {
   type NodeDocVersion,
 } from './membership';
 import { pollDelay, repeat } from './repeat';
-import { startupAction, startupMachine, type StartupState } from './startup';
-import { touchCursors } from './state_store';
+import { startupAction, startupMachine, type StartPosition, type StartupState } from './startup';
 import { WakeSignal } from './wake_signal';
 
 export type { DeliveryHandler } from './deliver';
@@ -65,7 +63,7 @@ export interface DurableRuntimeOptions {
   /** Only background-tasks nodes run cluster-scope consumers and cleanup. */
   readonly backgroundTasks: boolean;
   readonly subscriptions: readonly DurableSubscription[];
-  /** `kibana.uuid`: membership identity and node-scope cursor suffix. Duplicates are not handled. */
+  /** `kibana.uuid`: membership identity. Duplicates are not handled. */
   readonly kibanaUuid: string;
 }
 
@@ -74,7 +72,10 @@ const { sleep } = realClock;
 
 /**
  * The durable pub/sub runtime of one node: the startup machine, then the membership machine, the
- * consumption machine, and plain repeats for cleanup, the node-scope touch and the long-poll.
+ * consumption machine, and plain repeats for cleanup and the long-poll.
+ *
+ * After startup, a node that runs no cluster-scope key and no cleanup (a UI node) writes
+ * nothing but the events it publishes: node-scope positions are in memory.
  */
 export class DurableRuntime {
   private readonly specs: ReadonlyMap<string, KeySpec>;
@@ -95,14 +96,10 @@ export class DurableRuntime {
   private loop: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: DurableRuntimeOptions) {
-    const { kibanaUuid, backgroundTasks, subscriptions } = options;
+    const { backgroundTasks, subscriptions } = options;
     const specs = subscriptions
       .filter(({ scope }) => scope === 'node' || backgroundTasks)
-      .map((s): KeySpec => {
-        const node = s.scope === 'node' ? kibanaUuid : undefined;
-        const key = durableKey(s.consumer, s.topic);
-        return { ...s, key: node ? `${key}:${node}` : key, node };
-      });
+      .map((s): KeySpec => ({ ...s, key: durableKey(s.consumer, s.topic) }));
     this.specs = new Map(specs.map((spec) => [spec.key, spec]));
     this.infos = new Map(
       specs.map(({ key, topic, scope }) => [key, { id: key, topic, cluster: scope === 'cluster' }])
@@ -111,16 +108,13 @@ export class DurableRuntime {
 
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
-    const { client, serverless, subscriptions, clock, kibanaUuid, logger, timings } = this.options;
+    const { client, serverless, subscriptions, clock, logger, timings } = this.options;
     const action = startupAction({
       client,
       serverless,
       clusterKeys: subscriptions
         .filter(({ scope }) => scope === 'cluster')
         .map((s) => durableKey(s.consumer, s.topic)),
-      nodeKeys: this.nodeKeys(),
-      node: kibanaUuid,
-      wall: () => clock.wall(),
       random: () => clock.random(),
       sleep,
       storageGrace: timings.storageGrace,
@@ -143,7 +137,7 @@ export class DurableRuntime {
     });
     // Still STARTING: Kibana is stopping, or the machine failed (logged by `drive`).
     if (state.type !== 'ACTIVE') return false;
-    this.startBackground();
+    this.startBackground(state.start);
     return true;
   }
 
@@ -162,7 +156,7 @@ export class DurableRuntime {
     await leave(client, kibanaUuid, this.nodeDoc).catch(() => {});
   }
 
-  private startBackground(): void {
+  private startBackground(start: StartPosition): void {
     const { client, clock, timings, logger, backgroundTasks, kibanaUuid, kibanaVersion } =
       this.options;
     const signal = this.stopping.signal;
@@ -189,15 +183,9 @@ export class DurableRuntime {
       const delay = () => timings.cleanupInterval;
       void repeat(() => this.cleanup(), { delay, sleep, signal, onError: warn('cleanup') });
     }
-    const nodeKeys = this.nodeKeys();
-    if (nodeKeys.length > 0) {
-      const touch = () => touchCursors(client, nodeKeys, new Date(clock.wall()).toISOString());
-      const delay = () => touchIntervalFor(timings, this.options.retention);
-      void repeat(touch, { delay, sleep, signal, onError: warn('touching node positions') });
-    }
     if (this.specs.size === 0) return;
     this.pollCheckpoint();
-    this.startLoop();
+    this.startLoop(start);
   }
 
   /** The checkpoint long-poll only wakes the loop; every cycle reads a fresh checkpoint. */
@@ -223,7 +211,7 @@ export class DurableRuntime {
     });
   }
 
-  private startLoop(): void {
+  private startLoop({ generation, checkpoint }: StartPosition): void {
     const { client, clock, timings, logger, maxConcurrentHandlers } = this.options;
     const now = () => clock.monotonic();
     const config = { keys: this.infos, timings };
@@ -247,14 +235,19 @@ export class DurableRuntime {
       sleep,
       stop,
       now,
-      wall: () => clock.wall(),
       random: () => clock.random(),
       admitted: () => new Set([...this.infos.keys()].filter((id) => this.owns(id))),
       settled: () => this.settlements.settled(this.infos.keys()),
       deliver: (work) => deliver(handlers, work),
     });
-    const start = now();
-    this.keys = new Map([...this.infos.keys()].map((id) => [id, initialRecord(start)]));
+    const at = now();
+    this.keys = new Map(
+      [...this.infos.values()].map(({ id, cluster }) => [
+        id,
+        // Node scope begins where the log stood at startup; cluster scope at its cursor.
+        initialRecord(at, cluster ? undefined : { generation, position: checkpoint }),
+      ])
+    );
     this.loop = this.drive('consumption', loopMachine(actions, config, this.keys), (step) => {
       this.keys = step.state.keys;
       if (!('type' in step.event)) this.report(step.event);
@@ -325,12 +318,7 @@ export class DurableRuntime {
     const { client, logger, clock, retention, timings } = this.options;
     const budget = timings.cleanupBudget;
     const { deleted, stopped } = await runCleanup({ client, logger, clock, retention, budget });
-    const cursors = await collectAbandonedCursors({ client, logger, clock, retention });
-    if (deleted + cursors > 0) {
-      logger.debug(
-        `Pubsub cleanup deleted ${deleted} events (${stopped}) and ${cursors} node cursors.`
-      );
-    }
+    if (deleted > 0) logger.debug(`Pubsub cleanup deleted ${deleted} events (${stopped}).`);
   }
 
   /** Runs a machine until it ends or the runtime stops; a failing step is logged, never silent. */
@@ -372,9 +360,5 @@ export class DurableRuntime {
       return cluster && !(status?.type === 'HUNG' && now - status.since > timings.hungGrace);
     });
     return [CLEANUP_KEY, ...offered.map(({ id }) => id)];
-  }
-
-  private nodeKeys(): string[] {
-    return [...this.specs.values()].flatMap(({ key, node }) => (node ? [key] : []));
   }
 }

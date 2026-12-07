@@ -21,24 +21,33 @@ import { ensureCursor } from './state_store';
 
 /**
  * Startup (§3, §13) as a state-action machine with one idempotent action: STARTING until the
- * action reports the storage and this node's cursors ready (ACTIVE), or durable pub/sub cannot run
- * here (DISABLED). Only transient Elasticsearch failures are retried, a bounded number of times;
+ * action reports the storage and the cluster-scope cursors ready (ACTIVE), or durable pub/sub
+ * cannot run here (DISABLED). Only transient Elasticsearch failures are retried, a bounded number of times;
  * unusable storage and unexpected errors disable at once.
  *
  * It is a machine of its own, not a phase of the consumption machine: it runs, and decides
  * whether the node accepts durable publishes, on nodes that consume nothing; it gives up after
- * a bounded number of attempts where the loop backs off for ever; and membership, cleanup and
- * the touch start after it, not after the loop. It is not in the specs, whose traces begin
+ * a bounded number of attempts where the loop backs off for ever; and membership and cleanup
+ * start after it, not after the loop. It is not in the specs, whose traces begin
  * once a node is enrolled.
  */
+/**
+ * Where the log stood when this node started. Node-scope keys begin here, in memory: they
+ * handle what is stored after it, and nothing from before.
+ */
+export interface StartPosition {
+  readonly generation: string;
+  readonly checkpoint: number;
+}
+
 export type StartupState =
   /** `failures`: transient failures so far. */
   | { readonly type: 'STARTING'; readonly failures: number }
-  | { readonly type: 'ACTIVE' }
+  | { readonly type: 'ACTIVE'; readonly start: StartPosition }
   | { readonly type: 'DISABLED'; readonly reason: string };
 
 export type StartupOutcome =
-  | { readonly type: 'ready' }
+  | { readonly type: 'ready'; readonly start: StartPosition }
   | Exclude<StorageOutcome, { type: 'ready' }>;
 
 export interface StartupResult {
@@ -81,7 +90,7 @@ export const startupModel = (
   if (!result.ok) return disabled(result.error.message);
   const { outcome, sample } = result.value;
   if (outcome.type === 'ready') {
-    return { state: { type: 'ACTIVE' }, event: { type: 'active' }, wait: 0 };
+    return { state: { type: 'ACTIVE', start: outcome.start }, event: { type: 'active' }, wait: 0 };
   }
   if (outcome.type === 'unusable') return disabled(outcome.reason);
   const failures = state.failures + 1;
@@ -108,37 +117,35 @@ export const startupMachine = (
 export interface StartupDeps {
   readonly client: ElasticsearchClient;
   readonly serverless: boolean;
-  /** Every cluster-scope key (cursors are created on every node: UI nodes publish too). */
+  /**
+   * Every cluster-scope key. Their cursors are created by whichever node starts first, also one
+   * that runs none of them: it may publish before a node that does has started, and those
+   * events must not be skipped.
+   */
   readonly clusterKeys: readonly string[];
-  /** This node's node-scope keys and its `kibana.uuid`. */
-  readonly nodeKeys: readonly string[];
-  readonly node: string;
-  readonly wall: () => number;
   readonly random: () => number;
   readonly sleep: Sleep;
   /** How long incomplete storage is polled before it is reported. */
   readonly storageGrace: number;
 }
 
-/** Ensures the storage, then this node's cursors at the current checkpoint. Safe to repeat. */
+/**
+ * Ensures the storage, then the cluster-scope cursors at the current checkpoint. Safe to
+ * repeat: once the storage and the cursors exist, it writes nothing.
+ */
 const initialise = async (
-  { client, serverless, clusterKeys, nodeKeys, node, wall, sleep, storageGrace }: StartupDeps,
+  { client, serverless, clusterKeys, sleep, storageGrace }: StartupDeps,
   signal?: AbortSignal
 ): Promise<StartupOutcome> => {
   const storage = await ensureStorage({ client, serverless, grace: storageGrace, sleep, signal });
   if (storage.type !== 'ready') return storage;
   const { uuid } = storage;
   try {
-    const seqNo = await readCheckpoint(client);
-    const touchedAt = new Date(wall()).toISOString();
+    const checkpoint = await readCheckpoint(client);
     for (const key of clusterKeys) {
-      await ensureCursor(client, { key, uuid, seqNo });
+      await ensureCursor(client, { key, uuid, seqNo: checkpoint });
     }
-    // Node scope: an existing cursor is kept and touched before this node consumes.
-    for (const key of nodeKeys) {
-      await ensureCursor(client, { key, node, uuid, seqNo, touchedAt });
-    }
-    return { type: 'ready' };
+    return { type: 'ready', start: { generation: uuid, checkpoint } };
   } catch (error) {
     return retryableOutcome(error);
   }

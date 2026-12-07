@@ -45,10 +45,6 @@ const STATE_MAPPINGS: MappingTypeMapping = {
     type: keyword,
     index_uuid: keyword,
     seq_no: { type: 'long' },
-    /** Node-scope cursors: the owning `kibana.uuid`. */
-    node: keyword,
-    /** Node-scope cursors: wall clock of the last persist or touch; cleanup collects stale ones. */
-    touched_at: { type: 'date' },
     keys: keyword,
     last_seen: { type: 'date' },
     kibana_version: keyword,

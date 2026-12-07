@@ -19,6 +19,7 @@ import {
   planCommit,
   planPages,
   readableIds,
+  savedPosition,
   settle,
   unfinished,
   validate,
@@ -70,6 +71,25 @@ describe('admitRead / settle', () => {
     const keys = new Map([[C, hung]]);
     expect(readableIds(keys, config, OWNED, new Set(), 100)).toEqual([]);
     expect(readableIds(keys, config, OWNED, new Set([C]), 100)).toEqual([C]);
+  });
+});
+
+describe('savedPosition', () => {
+  const [clusterKey, nodeKey] = [config.keys.get(C), config.keys.get(N)];
+  if (!clusterKey || !nodeKey) throw new Error('missing fixture');
+  const cursors = new Map([[C, cursor(4)]]);
+
+  it('is the cursor document for cluster scope, whatever the scan position', () => {
+    expect(savedPosition(clusterKey, record({ scan: scanAt(9) }), cursors)).toEqual(cursor(4));
+    expect(savedPosition(clusterKey, record(), new Map())).toBeUndefined();
+  });
+
+  it('is the scan position, in memory, for node scope: there is no cursor to read', () => {
+    expect(savedPosition(nodeKey, record({ scan: scanAt(9, 'u7') }), cursors)).toEqual(
+      cursor(9, 'u7')
+    );
+    // A stopped key has dropped its scan; it is never validated again.
+    expect(savedPosition(nodeKey, record(), cursors)).toBeUndefined();
   });
 });
 
@@ -367,26 +387,27 @@ describe('planCommit', () => {
       [9],
     ],
     [
-      'node scope with handled events: lazily',
-      at(N, { scan: scanAt(9), dirty: 'handled' }),
-      lazy - 1,
-      false,
-      [],
-    ],
-    [
-      'node scope after the lazy interval',
-      at(N, { scan: scanAt(9), dirty: 'handled' }),
-      lazy,
-      false,
-      [9],
-    ],
-    [
-      'node scope with a reported loss: at once',
-      at(N, { scan: scanAt(9), dirty: 'reportedLost' }),
+      'cluster scope with a reported loss: at once',
+      at(C, { scan: scanAt(9), dirty: 'reportedLost' }),
       1,
       false,
       [9],
     ],
+    [
+      'node scope with handled events: never, its position is in memory',
+      at(N, { scan: scanAt(9), dirty: 'handled' }),
+      lazy,
+      false,
+      [],
+    ],
+    [
+      'node scope with a reported loss: never',
+      at(N, { scan: scanAt(9), dirty: 'reportedLost' }),
+      lazy,
+      false,
+      [],
+    ],
+    ['node scope at shutdown: never', at(N, { scan: scanAt(9), dirty: 'handled' }), lazy, true, []],
     [
       'a key in backoff: its handled prefix all the same',
       at(C, { scan: scanAt(9), dirty: 'handled', status: { type: 'BACKOFF', until: 99 } }),
@@ -409,14 +430,14 @@ describe('planCommit', () => {
       [],
     ],
     ['nothing new', at(C, { scan: scanAt(4), dirty: 'handled' }), lazy, true, []],
-    ['everything at shutdown', at(N, { scan: scanAt(9) }), 0, true, [9]],
+    ['everything at shutdown', at(C, { scan: scanAt(9) }), 0, true, [9]],
   ])('%s', (_, keys, now, final, expected) => {
     expect(planCommit(keys, config, now, final).map(({ position }) => position)).toEqual(expected);
   });
 
-  it('marks node-scope positions so they carry touched_at', () => {
-    expect(planCommit(at(N, { scan: scanAt(9) }), config, 0, true)).toEqual([
-      { id: N, generation: 'u1', position: 9, node: true },
+  it('names the key, its generation and the position to write', () => {
+    expect(planCommit(at(C, { scan: scanAt(9) }), config, 0, true)).toEqual([
+      { id: C, generation: 'u1', position: 9 },
     ]);
   });
 });

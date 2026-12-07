@@ -7,9 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
 import { loggerMock } from '@kbn/logging-mocks';
-import { collectAbandonedCursors, expiredPrefix, runCleanup, type CleanupStop } from './cleanup';
+import { expiredPrefix, runCleanup, type CleanupStop } from './cleanup';
 import { CLEANUP_PAGE_SIZE, type Clock } from './constants';
 import {
   append,
@@ -267,62 +266,5 @@ describe('runCleanup', () => {
         }
       }
     });
-  });
-});
-
-describe('collectAbandonedCursors', () => {
-  it('deletes node-scope cursors not touched within retention, conditionally on the version read', async () => {
-    const client = elasticsearchClientMock.createElasticsearchClient();
-    client.search.mockResolvedValue({
-      hits: {
-        hits: [
-          { _id: 'cursor:p.c:orders:a', _seq_no: 10, _primary_term: 1 },
-          { _id: 'cursor:p.c:orders:b', _seq_no: 11, _primary_term: 1 },
-        ],
-      },
-    } as never);
-    client.bulk.mockResolvedValue({
-      items: [
-        { delete: { status: 200, result: 'deleted' } },
-        { delete: { status: 409, error: { type: 'conflict' } } },
-        { delete: { status: 404, result: 'not_found' } },
-      ],
-    } as never);
-
-    await expect(
-      collectAbandonedCursors({ client, logger: loggerMock.create(), clock, retention: 7 * DAY })
-    ).resolves.toBe(1);
-    expect(client.search).toHaveBeenCalledWith(
-      expect.objectContaining({
-        query: {
-          bool: {
-            filter: [
-              { term: { type: 'cursor' } },
-              { exists: { field: 'node' } },
-              { range: { touched_at: { lt: iso(NOW - 7 * DAY) } } },
-            ],
-          },
-        },
-      })
-    );
-    expect(client.bulk).toHaveBeenCalledWith({
-      operations: [10, 11].map((seqNo, i) => ({
-        delete: {
-          _index: '.kibana-pubsub-state',
-          _id: `cursor:p.c:orders:${i === 0 ? 'a' : 'b'}`,
-          if_seq_no: seqNo,
-          if_primary_term: 1,
-        },
-      })),
-    });
-  });
-
-  it('does nothing when every node-scope cursor is fresh', async () => {
-    const client = elasticsearchClientMock.createElasticsearchClient();
-    client.search.mockResolvedValue({ hits: { hits: [] } } as never);
-    await expect(
-      collectAbandonedCursors({ client, logger: loggerMock.create(), clock, retention: DAY })
-    ).resolves.toBe(0);
-    expect(client.bulk).not.toHaveBeenCalled();
   });
 });

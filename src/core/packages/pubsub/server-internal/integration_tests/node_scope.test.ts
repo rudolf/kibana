@@ -9,9 +9,7 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
-import { loggerMock } from '@kbn/logging-mocks';
-import { collectAbandonedCursors } from '../src/durable/cleanup';
-import { durableKey, EVENTS_INDEX, STATE_INDEX, systemClock } from '../src/durable/constants';
+import { durableKey, EVENTS_INDEX, STATE_INDEX } from '../src/durable/constants';
 import { rendezvousScore } from '../src/durable/membership';
 import { cursorId } from '../src/durable/state_store';
 import {
@@ -34,8 +32,8 @@ import {
 } from './helpers';
 
 const DAY = 24 * 3600_000;
-const nodeCursor = (consumer: string, uuid: string) =>
-  cursorId(`${durableKey(consumer, TOPIC)}:${uuid}`);
+/** Client calls that change Elasticsearch; publishing an event is `create`. */
+const WRITES = ['index', 'update', 'bulk', 'delete', 'indices.create', 'indices.putAlias'];
 
 describe('durable pubsub node scope', () => {
   let es: TestEs;
@@ -81,65 +79,67 @@ describe('durable pubsub node scope', () => {
     return doc.found ? doc._source : undefined;
   };
 
-  it('replays missed events after a restart in place; a new kibana.uuid starts at the newest', async () => {
+  it('starts at the checkpoint when its node starts: nothing published while it was down, also after a restart in place', async () => {
     const log: Delivery[] = [];
     const sub = (label: string) => [recordingSubscription(label, 'test.n', log, { scope: 'node' })];
     const publisher = await node({ name: 'p', subscriptions: [], backgroundTasks: false });
+    for (const id of range(2, 'early')) await publish(publisher, id);
     const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
     for (const id of range(3)) await publish(publisher, id);
     await waitFor(() => idsOf(log, 'test.n', 'n1').length >= 3);
+    // Nothing from before it started.
+    expect(idsOf(log, 'test.n', 'n1')).toEqual(range(3));
     await first.runtime.stop();
 
     for (const id of range(3, 'missed')) await publish(publisher, id);
     await node({ name: 'n1-again', kibanaUuid: 'n1', subscriptions: sub('n1-again') });
     await node({ name: 'n2', subscriptions: sub('n2') });
-    await sleep(1_000);
     await publish(publisher, 'after');
     await waitFor(() => idsOf(log, 'test.n', 'n2').includes('after'));
     await waitFor(() => idsOf(log, 'test.n', 'n1-again').includes('after'));
-    expect(idsOf(log, 'test.n', 'n1-again')).toEqual([...range(3, 'missed'), 'after']);
+    // The same `kibana.uuid` is a new start like any other: no catch-up.
+    expect(idsOf(log, 'test.n', 'n1-again')).toEqual(['after']);
     expect(idsOf(log, 'test.n', 'n2')).toEqual(['after']);
   });
 
-  const ageCursor = (id: string) =>
-    client.update({
-      index: STATE_INDEX,
-      id,
-      doc: { touched_at: new Date(Date.now() - 10 * DAY).toISOString() },
-      refresh: true,
+  it('writes nothing but the events it publishes on a UI node with only node-scope subscriptions', async () => {
+    const log: Delivery[] = [];
+    // A background-tasks node started first, so the storage exists.
+    const bt = await node({ name: 'bt', subscriptions: [] });
+    const ui = await node({
+      name: 'ui',
+      backgroundTasks: false,
+      subscriptions: [
+        recordingSubscription('ui', 'test.n', log, {
+          scope: 'node',
+          before: (event, { attempt }) => {
+            if (event.id === 'e0001' && attempt === 1) throw new Error('once');
+          },
+        }),
+      ],
     });
+    for (const id of range(3)) await publish(bt, id);
+    await publish(ui, 'mine');
+    await waitFor(() => idsOf(log, 'test.n', 'ui').includes('mine'));
+    // In order, the failed head retried in memory.
+    expect(idsOf(log, 'test.n', 'ui')).toEqual([...range(3), 'mine']);
+    await ui.runtime.stop();
 
-  it('collects cursors not touched within retention, and keeps fresh ones', async () => {
-    const log: Delivery[] = [];
-    const sub = (label: string) => [recordingSubscription(label, 'test.n', log, { scope: 'node' })];
-    const gone = await node({ name: 'gone', subscriptions: sub('gone'), backgroundTasks: false });
-    await node({ name: 'live', subscriptions: sub('live'), backgroundTasks: false });
-    await gone.runtime.stop();
-    await ageCursor(nodeCursor('test.n', 'gone')); // as if stopped more than retention ago
-
-    await node({ name: 'cleaner', subscriptions: [] });
-    await waitFor(async () => (await cursor(nodeCursor('test.n', 'gone'))) === undefined);
-    expect(await cursor(nodeCursor('test.n', 'live'))).toBeDefined();
+    // Startup, consumption, the retry and shutdown wrote nothing; only the publish did.
+    const written = WRITES.filter((api) => ui.calls.has(api));
+    expect(written).toEqual([]);
+    expect(ui.calls.get('create')).toBe(1);
+    // No position of the node-scope consumer is stored anywhere.
+    await client.indices.refresh({ index: STATE_INDEX });
+    const { hits } = await client.search({
+      index: STATE_INDEX,
+      query: { term: { type: 'cursor' } },
+    });
+    expect(hits.hits).toEqual([]);
+    ui.logger.warn.mockClear(); // the expected retry
   });
 
-  it('replays after stop, publish, cleanup and a restart in place within retention', async () => {
-    const log: Delivery[] = [];
-    const sub = (label: string) => [recordingSubscription(label, 'test.n', log, { scope: 'node' })];
-    const cleaner = await node({ name: 'cleaner', subscriptions: [] });
-    const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
-    await publish(cleaner, 'before');
-    await waitFor(() => idsOf(log, 'test.n', 'n1').includes('before'));
-    await first.runtime.stop(); // graceful: no node doc for UI nodes, cursor stays
-    for (const id of range(3, 'missed')) await publish(cleaner, id);
-    await sleep(3_000); // several cleanup passes run
-    expect(await cursor(nodeCursor('test.n', 'n1'))).toBeDefined();
-
-    await node({ name: 'n1-again', kibanaUuid: 'n1', subscriptions: sub('n1-again') });
-    await waitFor(() => idsOf(log, 'test.n', 'n1-again').length >= 3);
-    expect(idsOf(log, 'test.n', 'n1-again')).toEqual(range(3, 'missed'));
-  });
-
-  it('never collects the cursor of a live UI node stuck past retention: it gets onHistoryLost', async () => {
+  it('a running UI node stuck past retention gets onHistoryLost and continues after the fence', async () => {
     const log: Delivery[] = [];
     const lost: PubSubHistoryLost[] = [];
     let failing = true;
@@ -160,65 +160,19 @@ describe('durable pubsub node scope', () => {
     for (const id of range(5, 'old')) {
       await publish(cleaner, id, {}, { acceptedAt: new Date(Date.now() - 10 * DAY).toISOString() });
     }
-    // Cleanup deletes every event (the fence passes the stuck cursor), once the cleaner has
-    // joined, and then runs cursor GC repeatedly.
+    // Cleanup deletes every event once the cleaner has joined: the fence passes the position
+    // the UI node holds in memory.
     await waitFor(async () => {
       await client.indices.refresh({ index: EVENTS_INDEX });
       return (await client.count({ index: EVENTS_INDEX })).count === 0;
     });
-    await sleep(1_500);
-    expect(await cursor(nodeCursor('test.n', 'ui'))).toBeDefined();
     failing = false;
     await waitFor(() => lost.length > 0);
     expect(lost).toEqual([{ reason: 'retention', fromSeqNo: 0, toSeqNo: 4 }]);
     await publish(cleaner, 'fresh');
     await waitFor(() => idsOf(log, 'test.n', 'ui').includes('fresh'));
-  });
-
-  it('keeps the cursor of a node that restarts in place while a cleanup delete is in flight', async () => {
-    const log: Delivery[] = [];
-    const lost: PubSubHistoryLost[] = [];
-    const sub = (label: string) => [
-      recordingSubscription(label, 'test.n', log, { scope: 'node', lost }),
-    ];
-    const publisher = await node({ name: 'p', subscriptions: [], backgroundTasks: false });
-    const first = await node({ name: 'n1', subscriptions: sub('n1'), backgroundTasks: false });
-    await first.runtime.stop();
-    await publish(publisher, 'missed');
-    await ageCursor(nodeCursor('test.n', 'n1'));
-
-    // The cleaner has read the stale cursor; the node restarts (and touches) before the delete.
-    let restarted: Promise<TestNode> | undefined;
-    const gated = new Proxy(client, {
-      get(target, prop) {
-        const value: unknown = Reflect.get(target, prop);
-        if (prop === 'bulk' && typeof value === 'function') {
-          return async (...args: unknown[]) => {
-            restarted ??= node({
-              name: 'n1-again',
-              kibanaUuid: 'n1',
-              subscriptions: sub('n1-again'),
-              backgroundTasks: false,
-            });
-            await restarted;
-            return (value as (...a: unknown[]) => unknown).apply(target, args);
-          };
-        }
-        return value;
-      },
-    });
-    const deleted = await collectAbandonedCursors({
-      client: gated,
-      logger: loggerMock.create(),
-      clock: systemClock,
-      retention: 7 * DAY,
-    });
-
-    expect(restarted).toBeDefined(); // the gate was reached
-    expect(deleted).toBe(0);
-    expect(await cursor(nodeCursor('test.n', 'n1'))).toBeDefined();
-    await waitFor(() => idsOf(log, 'test.n', 'n1-again').includes('missed'));
-    expect(lost).toEqual([]);
+    // It continued after the fence: none of the lost events was handled.
+    expect(idsOf(log, 'test.n', 'ui')).toEqual(['fresh']);
   });
 
   it('lets a node that lost a key store the position it reached, never lowering a saved one', async () => {

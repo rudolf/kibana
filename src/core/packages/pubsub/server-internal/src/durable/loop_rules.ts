@@ -26,7 +26,9 @@ import type { CursorDoc } from './state_store';
 
 /** Pure rules of the consumption machine, each table-tested on its own. */
 
-export const initialRecord = (now: number): KeyRecord => ({
+/** A key's record at startup; node scope is given the `scan` position it starts at. */
+export const initialRecord = (now: number, scan?: KeyRecord['scan']): KeyRecord => ({
+  scan,
   knownSavedPosition: -1,
   knownSavedAt: now,
   admittedAtRead: false,
@@ -68,6 +70,19 @@ export const readableIds = (
     const info = config.keys.get(id);
     return info && admitRead(info, settle(record, settled.has(id)), admitted, at) ? [id] : [];
   });
+
+/**
+ * The position READ validates. Cluster scope: the cursor document. Node scope has none: its
+ * scan position, in memory, stands in for it (and is lost with the process).
+ */
+export const savedPosition = (
+  { id, cluster }: KeyInfo,
+  { scan }: KeyRecord,
+  cursors: Reads['cursors']
+): CursorDoc | undefined => {
+  if (cluster) return cursors.get(id);
+  return scan && { type: 'cursor', index_uuid: scan.generation, seq_no: scan.position };
+};
 
 export type Validation =
   | { readonly type: 'stop'; readonly reason: string }
@@ -218,11 +233,12 @@ export const unfinished = (outcome: Outcome): boolean =>
   (outcome.type === 'handled' && !outcome.drained && !outcome.failure);
 
 /**
- * The commit candidates to submit (`DurableLog.tla`: COMMITSubmit): at once what cluster scope
- * handled and what either scope reported lost; scanned advances and node scope lazily; everything
- * when `final` (shutdown). Ownership plays no part: a position this node earned is stored even if
- * the key has moved on (handoff variant a; the write is a maximum). A stopped key's scan is no
- * longer justified, and one above the checkpoint waits until that is settled.
+ * The commit candidates to submit (`DurableLog.tla`: COMMITSubmit), for cluster scope only
+ * (node scope saves nothing): at once what was handled or reported lost; scanned advances
+ * lazily; everything when `final` (shutdown). Ownership plays no part: a position this node
+ * earned is stored even if the key has moved on (handoff variant a; the write is a maximum).
+ * A stopped key's scan is no longer justified, and one above the checkpoint waits until that
+ * is settled.
  */
 export const planCommit = (
   keys: Keys,
@@ -232,15 +248,12 @@ export const planCommit = (
 ): CommitCandidate[] =>
   [...keys].flatMap(([id, { scan, knownSavedPosition, knownSavedAt, dirty, status }]) => {
     const info = config.keys.get(id);
-    if (!info || !scan || scan.position <= knownSavedPosition) return [];
+    if (!info?.cluster || !scan || scan.position <= knownSavedPosition) return [];
     if (status.type === 'STOPPED' || status.type === 'AHEAD') return [];
     const due =
-      final ||
-      dirty === 'reportedLost' ||
-      (info.cluster && dirty === 'handled') ||
-      now - knownSavedAt >= config.timings.lazyPersistInterval;
+      final || dirty !== undefined || now - knownSavedAt >= config.timings.lazyPersistInterval;
     const { generation, position } = scan;
-    return due ? [{ id, generation, position, node: !info.cluster }] : [];
+    return due ? [{ id, generation, position }] : [];
   });
 
 /**

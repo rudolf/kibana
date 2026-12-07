@@ -37,7 +37,8 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const { store, client } = scriptedStore((write) => {
     if (write.type === 'cursor') trace.push(`write ${write.id}@${write.seqNo}`);
   });
-  store.cursors.set(C, 4).set(N, 4);
+  // The cluster-scope key has a cursor; the node-scope key starts at the same position, in memory.
+  store.cursors.set(C, 4);
   const es = Object.assign(store, { failSearches: 0 });
   const fence = () => es.fences.get(es.uuid) ?? -1;
   let owned: ReadonlySet<string> = new Set([C]);
@@ -77,10 +78,12 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
         const facts = { type: 'read', admitted: owned, settled, at } as const;
         if (ids.length === 0) return facts;
         const cursors = new Map(
-          ids.map((id) => [
-            id,
-            { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
-          ])
+          ids
+            .filter((id) => config.keys.get(id)?.cluster)
+            .map((id) => [
+              id,
+              { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
+            ])
         );
         const { checkpoint, uuid: generation } = es;
         return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence() } };
@@ -122,7 +125,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
       guard(async () => {
         // The real planning and write path, against the scripted store.
         const candidates = planCommit(keys, config, time.now(), final);
-        const writes = await submitPositions(client, candidates, 'now');
+        const writes = await submitPositions(client, candidates);
         for (const { id, position, outcome } of writes) {
           if (outcome === 'updated') trace.push(`commit ${id}@${position} at ${time.now()}`);
         }
@@ -132,7 +135,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
 
   const keys = new Map([
     [C, initialRecord(0)],
-    [N, initialRecord(0)],
+    [N, initialRecord(0, { generation: 'u1', position: 4 })],
   ]);
   const steps: Array<Step<LoopState, LoopEvent | { type: 'initial' }>> = [];
   const done = (async () => {
@@ -186,7 +189,7 @@ const handled = (trace: readonly string[], key: string) =>
   trace.filter((line) => line.startsWith(`${key} `));
 
 describe('node simulation', () => {
-  /** Starts at checkpoint 4 with both cursors there. */
+  /** Starts at checkpoint 4, with the cursor and the node-scope position there. */
   const start = async (options?: { maxConcurrentHandlers?: number }) => {
     const sim = simulate(options);
     sim.es.checkpoint = 4;
@@ -196,18 +199,90 @@ describe('node simulation', () => {
     return sim;
   };
 
-  it('commits a burst for cluster scope right after DELIVER, node scope lazily', async () => {
+  it('commits a burst for cluster scope right after DELIVER; node scope writes nothing, ever', async () => {
     const sim = await start();
     sim.publish(3);
     await sim.time.advance(timings.minCycleInterval + 100);
     expect(handled(sim.trace, C)).toHaveLength(3);
+    expect(handled(sim.trace, N)).toHaveLength(3);
     expect(sim.es.cursors.get(C)).toBe(7);
-    expect(sim.es.cursors.get(N)).toBe(4);
     // The commit is the step right after DELIVER, at the same virtual time.
     const deliverAt = sim.trace.find((l) => l.startsWith(`${C} e7`))?.split(' at ')[1];
     expect(sim.trace).toContain(`commit ${C}@7 at ${deliverAt}`);
+    // The node-scope key moved on in memory only: not lazily, and not at shutdown either.
+    expect(sim.key(N)?.scan).toEqual({ generation: 'u1', position: 7 });
     await sim.time.advance(timings.lazyPersistInterval);
-    expect(sim.es.cursors.get(N)).toBe(7);
+    await sim.stop();
+    expect([...sim.es.cursors.keys()]).toEqual([C]);
+    expect(sim.es.writes.filter(({ type }) => type === 'cursor')).toEqual([
+      { type: 'cursor', id: C, seqNo: 7 },
+    ]);
+  });
+
+  it('starts a node-scope key at the position it is given, not at the head of the log', async () => {
+    const sim = simulate();
+    // Three events were stored before this node started at checkpoint 4: e2, e3, e4.
+    sim.es.checkpoint = 1;
+    sim.publish(3);
+    sim.handlers.set(N, recording(sim, N));
+    sim.publish(1);
+    await sim.time.advance(timings.minCycleInterval);
+    expect(handled(sim.trace, N).map((l) => l.split(' ')[1])).toEqual(['e5#1']);
+    await sim.stop();
+  });
+
+  it('retries a failing node-scope head in memory, then moves on', async () => {
+    const sim = await start();
+    let fail = true;
+    sim.handlers.set(N, (event, { attempt }) => {
+      sim.trace.push(`${N} ${event.id}#${attempt}`);
+      if (event.id === 'e5' && fail) throw new Error('boom');
+    });
+    sim.publish(2);
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.key(N)).toMatchObject({ status: { type: 'BACKOFF' }, scan: { position: 4 } });
+    fail = false;
+    await sim.time.advance(timings.retryBase + timings.minCycleInterval);
+    expect(handled(sim.trace, N)).toEqual([`${N} e5#1`, `${N} e5#2`, `${N} e6#1`]);
+    expect(sim.key(N)).toMatchObject({ status: { type: 'READY' }, scan: { position: 6 } });
+    await sim.stop();
+  });
+
+  it('a node-scope key behind the fence calls onHistoryLost and continues after it, writing nothing', async () => {
+    const sim = await start();
+    sim.handlers.delete(C);
+    sim.setOwned([]);
+    // The node-scope head keeps failing while retention passes its events.
+    let fail = true;
+    sim.handlers.set(N, (event, { attempt }) => {
+      sim.trace.push(`${N} ${event.id}#${attempt}`);
+      if (fail) throw new Error('poison');
+    });
+    sim.publish(2, RETENTION + DAY); // 5, 6: older than retention
+    await sim.time.advance(timings.minCycleInterval);
+    expect(await sim.cleanup()).toEqual({ deleted: 2, stopped: 'done' });
+    sim.publish(1); // 7
+    fail = false;
+    await sim.time.advance(timings.retryCap);
+    const mine = sim.trace.filter((l) => l.includes(N));
+    expect(mine).toEqual([
+      `${N} e5#1`,
+      `hook ${N}`,
+      expect.stringMatching(/^log .*lost events 5..6 to retention/),
+      `${N} e7#1`,
+    ]);
+    expect(sim.key(N)?.scan).toEqual({ generation: 'u1', position: 7 });
+    await sim.stop();
+    expect(sim.es.writes.filter(({ type }) => type === 'cursor')).toEqual([]);
+  });
+
+  it('stops a node-scope key when the log is replaced: its position is of the old generation', async () => {
+    const sim = await start();
+    sim.es.uuid = 'u2';
+    sim.publish();
+    await sim.time.advance(timings.minCycleInterval);
+    expect(sim.key(N)).toMatchObject({ status: { type: 'STOPPED' }, scan: undefined });
+    expect(handled(sim.trace, N)).toEqual([]);
     await sim.stop();
   });
 
@@ -268,7 +343,8 @@ describe('node simulation', () => {
     await sim.stop();
     expect(handled(sim.trace, C)).toHaveLength(1);
     expect(sim.es.cursors.get(C)).toBe(5);
-    expect(sim.es.cursors.get(N)).toBe(5); // node scope flushed too
+    expect(handled(sim.trace, N)).toHaveLength(1);
+    expect(sim.es.cursors.has(N)).toBe(false); // node scope has nothing to flush
     expect(sim.phase()).toBe('DONE');
   });
 
@@ -336,10 +412,7 @@ describe('node simulation', () => {
     await sim.stop();
     expect(sim.phase()).toBe('DONE');
     expect(sim.steps[sim.steps.length - 1].event).toMatchObject({
-      unsaved: [
-        { id: C, position: 5 },
-        { id: N, position: 5 },
-      ],
+      unsaved: [{ id: C, position: 5 }],
     });
   });
 
