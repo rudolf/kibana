@@ -31,7 +31,14 @@ const setup = () => {
     _source: { type: 'cursor', index_uuid: 'u1', seq_no: seqNo },
   });
   client.mget.mockResolvedValue({
-    docs: [{ found: true, _source: { type: 'fence', seq_no: 2 } }, found(4)],
+    docs: [found(4)],
+  } as never);
+  client.fleet.msearch.mockResolvedValue({
+    responses: [{ timed_out: false, _shards: { failed: 0 }, hits: { hits: [] } }],
+  } as never);
+  client.get.mockResolvedValue({
+    found: true,
+    _source: { type: 'fence', seq_no: 2 },
   } as never);
   let now = 0;
   const actions = loopActions({
@@ -54,17 +61,18 @@ const setup = () => {
 };
 
 describe('loopActions.read', () => {
-  it('samples the checkpoint first, then the events index UUID, then cursors and the fence', async () => {
+  it('samples the checkpoint first, then the events index UUID, then cursors (no fence read)', async () => {
     const { client, actions, keys } = setup();
     expect(await actions.read(keys)()).toMatchObject({
       type: 'read',
       admitted: OWNED,
-      reads: { checkpoint: 10, indexUuid: 'u1', retentionFence: 2 },
+      reads: { checkpoint: 10, indexUuid: 'u1' },
     });
     const order = [client.fleet.globalCheckpoints, client.indices.getSettings, client.mget].map(
       (call) => call.mock.invocationCallOrder[0]
     );
     expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(client.get).not.toHaveBeenCalled();
   });
 
   it('reports lost storage instead of failing when the events index is gone', async () => {
@@ -111,26 +119,47 @@ describe('loopActions.read', () => {
 });
 
 describe('loopActions.read, node scope', () => {
-  it('reads a cursor for the cluster-scope key only; the fence serves both', async () => {
+  it('reads cursors for cluster-scope keys only, without the fence', async () => {
     const { client, actions, keys } = setup();
     const result = await actions.read(keys)();
     expect(client.mget).toHaveBeenCalledWith({
       index: '.kibana_pubsub_state',
-      ids: ['fence:u1', `cursor:${C}`],
+      ids: [`cursor:${C}`],
     });
     expect(result).toMatchObject({ reads: { cursors: new Map([[C, expect.anything()]]) } });
   });
 
-  it('still reads the checkpoint, the events index UUID and the fence when only node scope is readable', async () => {
+  it('reads the checkpoint and events index UUID without calling mget when only node scope is readable', async () => {
     const { client, actions } = setup();
-    client.mget.mockResolvedValue({
-      docs: [{ found: true, _source: { type: 'fence', seq_no: 2 } }],
-    } as never);
     const keys = new Map([[N, record({ scan: scanAt(5) })]]);
     expect(await actions.read(keys)()).toMatchObject({
-      reads: { checkpoint: 10, indexUuid: 'u1', retentionFence: 2, cursors: new Map() },
+      reads: { checkpoint: 10, indexUuid: 'u1', cursors: new Map() },
     });
-    expect(client.mget).toHaveBeenCalledWith({ index: '.kibana_pubsub_state', ids: ['fence:u1'] });
+    expect(client.mget).not.toHaveBeenCalled();
+  });
+});
+
+describe('loopActions.search', () => {
+  it('searches, then reads the events index UUID and the fence after the search', async () => {
+    const { client, actions } = setup();
+    const result = await actions.search({ checkpoint: 10, indexUuid: 'u1', cursors: new Map() }, [
+      { from: 4, keys: [{ id: C, topic: 'orders' }] },
+    ])();
+    expect(result).toMatchObject({
+      type: 'searched',
+      indexUuidAfter: 'u1',
+      retentionFence: 2,
+    });
+    expect(client.get).toHaveBeenCalledWith(
+      { index: '.kibana_pubsub_state', id: 'fence:u1' },
+      { ignore: [404] }
+    );
+    expect(client.indices.getSettings.mock.invocationCallOrder[0]).toBeGreaterThan(
+      client.fleet.msearch.mock.invocationCallOrder[0]
+    );
+    expect(client.get.mock.invocationCallOrder[0]).toBeGreaterThan(
+      client.fleet.msearch.mock.invocationCallOrder[0]
+    );
   });
 });
 

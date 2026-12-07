@@ -96,7 +96,6 @@ const states: {
         ],
       },
     ],
-    work: [],
   },
   DELIVER: {
     ...base,
@@ -159,14 +158,29 @@ describe('loopModel: (state, result) → next', () => {
       false,
       { phase: 'COMMIT' },
     ],
+    ['READ, stopping', states.READ, readOf(reads()), true, { phase: 'COMMIT', final: true }],
     [
-      'READ + fence passed',
-      states.READ,
-      readOf(reads({ retentionFence: 6 }), NONE),
+      'SEARCH + pages',
+      states.SEARCH,
+      searchedOf([{ ok: true, events: [event(5)] }]),
+      false,
+      { phase: 'DELIVER', more: false },
+    ],
+    [
+      'SEARCH + fence passed start → DELIVER history loss',
+      states.SEARCH,
+      searchedOf([{ ok: true, events: [event(7)] }], 'u1', 6),
       false,
       {
         phase: 'DELIVER',
+        more: false,
         work: [
+          {
+            kind: 'lost',
+            id: C,
+            indexUuid: 'u1',
+            lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
+          },
           {
             kind: 'lost',
             id: N,
@@ -175,14 +189,6 @@ describe('loopModel: (state, result) → next', () => {
           },
         ],
       },
-    ],
-    ['READ, stopping', states.READ, readOf(reads()), true, { phase: 'COMMIT', final: true }],
-    [
-      'SEARCH + pages',
-      states.SEARCH,
-      searchedOf([{ ok: true, events: [event(5)] }]),
-      false,
-      { phase: 'DELIVER', more: false },
     ],
     [
       'SEARCH + empty page',
@@ -277,13 +283,6 @@ describe('loopModel: (state, result) → next', () => {
       committedOf({ id: C, position: 9, outcome: 'failed', error: '429' }),
       false,
       { phase: 'WAIT', errors: 3, pause: 2_000, idle: 0 },
-    ],
-    [
-      'READ + the reported loss just found: DELIVER, then COMMIT at once',
-      states.READ,
-      readOf(reads({ retentionFence: 6, checkpoint: 6 })),
-      false,
-      { phase: 'DELIVER', more: false },
     ],
     [
       'DELIVER + loss reported: COMMIT, and read again at once',

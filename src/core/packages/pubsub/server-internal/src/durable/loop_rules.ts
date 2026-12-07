@@ -86,16 +86,14 @@ export const savedPosition = (
 
 export type Validation =
   | { readonly type: 'stop'; readonly reason: string }
-  | { readonly type: 'lost'; readonly position: number; readonly work: Work }
   | { readonly type: 'ahead'; readonly since: number }
   | { readonly type: 'read'; readonly position: number };
 
-/** §5.3/§13 for one key (`DurableLog.tla`: READFold): read from `position`, or history lost, ahead, or stop. */
+/** §5.3/§13 for one key (`DurableLog.tla`: READFold): read from `position`, ahead, or stop. */
 export const validate = (
-  id: string,
   { scan, status }: KeyRecord,
   cursor: CursorDoc | undefined,
-  { indexUuid, retentionFence, checkpoint }: Reads,
+  { indexUuid, checkpoint }: Reads,
   now: number,
   timings: DurableTimings
 ): Validation => {
@@ -109,10 +107,6 @@ export const validate = (
   // Trust the scan position only within this events index and at or below the checkpoint.
   const scanned = scan?.indexUuid === indexUuid && scan.position <= checkpoint;
   const position = Math.max(cursor.seq_no, scanned ? scan.position : -1);
-  if (position < retentionFence) {
-    const lost = { reason: 'retention', fromSeqNo: position + 1, toSeqNo: retentionFence } as const;
-    return { type: 'lost', position, work: { kind: 'lost', id, indexUuid, lost } };
-  }
   if (position <= checkpoint) return { type: 'read', position };
   // A primary failover can briefly report a lower checkpoint; longer means lost writes.
   const since = status.type === 'AHEAD' ? status.since : now;
@@ -142,8 +136,14 @@ export interface Pages {
 }
 
 /**
- * Turns sub-search pages into work (`DurableLog.tla`: SEARCHFold). The bracket discards every
- * page if the events index UUID changed, and a page whose start a deletion may have passed.
+ * Turns sub-search pages into work (`DurableLog.tla`: SEARCHFold). The post-search bracket
+ * discards every page if the events index UUID changed. Otherwise, per group starting at `from`,
+ * `retentionFence <= from` means the page is complete; `retentionFence > from` reports history
+ * loss `from+1..retentionFence` and discards the page so the key continues from `retentionFence`
+ * on the next search.
+ *
+ * Cleanup raises the fence before deleting, so any deletion that could affect the search is
+ * visible in the fence read after it; later deletions do not matter.
  */
 export const planPages = (
   groups: readonly Group[],
@@ -165,7 +165,14 @@ export const planPages = (
       return;
     }
     if (retentionFence > group.from) {
-      more = true; // the next READ sees the history loss
+      const lost = {
+        reason: 'retention',
+        fromSeqNo: group.from + 1,
+        toSeqNo: retentionFence,
+      } as const;
+      for (const { id } of group.keys) {
+        work.push({ kind: 'lost', id, indexUuid, lost });
+      }
       return;
     }
     const { events } = item;

@@ -39,7 +39,10 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   });
   // The cluster-scope key has a cursor; the node-scope key starts at the same position, in memory.
   store.cursors.set(C, 4);
-  const es = Object.assign(store, { failSearches: 0 });
+  const es = Object.assign(store, {
+    failSearches: 0,
+    onSearch: undefined as (() => Promise<void> | void) | undefined,
+  });
   const fence = () => es.fences.get(es.uuid) ?? -1;
   let owned: ReadonlySet<string> = new Set([C]);
   const handlers = new Map<string, DeliveryHandler>();
@@ -86,7 +89,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             ])
         );
         const { checkpoint, uuid: indexUuid } = es;
-        return { ...facts, reads: { checkpoint, indexUuid, cursors, retentionFence: fence() } };
+        return { ...facts, reads: { checkpoint, indexUuid, cursors } };
       }),
     search: ({ checkpoint }, groups) =>
       guard(async () => {
@@ -94,6 +97,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
           es.failSearches -= 1;
           throw new Error('search failed');
         }
+        await es.onSearch?.();
         const items = groups.map(({ from }) => ({
           ok: true as const,
           events: es.events
@@ -315,7 +319,7 @@ describe('node simulation', () => {
     await sim.stop();
   });
 
-  it('calls onHistoryLost, logs, then writes the cursor at the fence, and continues after it', async () => {
+  it('consumer already behind: loss is detected after the search, reported, saved, and continues from the fence', async () => {
     const sim = await start();
     sim.publish(2, RETENTION + DAY); // 5, 6: older than retention
     sim.publish(2); // 7, 8
@@ -323,7 +327,11 @@ describe('node simulation', () => {
     expect(await sim.cleanup()).toEqual({ deleted: 2, stopped: 'done' });
     expect(sim.es.fences.get('u1')).toBe(6);
     expect(sim.es.events.map(({ id }) => id)).toEqual(['e7', 'e8']);
+    const beforeSteps = sim.steps.length;
     await sim.time.advance(2 * timings.minCycleInterval);
+    // READ did not read the fence: the cycle went READ → SEARCH → DELIVER (loss).
+    const phases = sim.steps.slice(beforeSteps).map(({ state }) => state.phase);
+    expect(phases.slice(0, 4)).toEqual(['READ', 'SEARCH', 'DELIVER', 'COMMIT']);
     const order = sim.trace.filter((l) => !l.startsWith(`${N} `) && l.includes(C));
     expect(order.slice(0, 3)).toEqual([
       `hook ${C}`,
@@ -331,6 +339,33 @@ describe('node simulation', () => {
       `write ${C}@6`,
     ]);
     expect(handled(sim.trace, C).map((l) => l.split(' ')[1])).toEqual(['e7#1', 'e8#1']);
+    expect(handled(sim.trace, N).map((l) => l.split(' ')[1])).toEqual(['e7#1', 'e8#1']);
+    await sim.stop();
+  });
+
+  it('cleanup deletes during the search: fence read after the search reports history loss, nothing skipped', async () => {
+    const sim = await start();
+    sim.publish(2, RETENTION + DAY); // 5, 6: older than retention
+    sim.publish(2); // 7, 8: fresh
+    // READ completes while fence is still -1; cleanup raises the fence and deletes 5..6 during SEARCH.
+    let cleaned = false;
+    sim.es.onSearch = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      expect(await sim.cleanup()).toEqual({ deleted: 2, stopped: 'done' });
+    };
+    await sim.time.advance(2 * timings.minCycleInterval);
+    expect(cleaned).toBe(true);
+    // Both cluster scope and node scope saw the fence after the search, reported 5..6 lost, and
+    // then delivered 7..8 without skipping anything.
+    for (const key of [C, N]) {
+      const mine = sim.trace.filter((l) => l.includes(key));
+      expect(mine[0]).toBe(`hook ${key}`);
+      expect(mine[1]).toMatch(/^log .*lost events 5..6 to retention/);
+      expect(handled(sim.trace, key).map((l) => l.split(' ')[1])).toEqual(['e7#1', 'e8#1']);
+    }
+    expect(sim.es.cursors.get(C)).toBe(8);
+    expect(sim.key(N)?.scan).toEqual({ indexUuid: 'u1', position: 8 });
     await sim.stop();
   });
 

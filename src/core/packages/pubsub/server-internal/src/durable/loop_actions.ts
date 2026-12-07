@@ -28,7 +28,7 @@ import type {
   Work,
 } from './loop_model';
 import { planCommit, readableIds } from './loop_rules';
-import { advanceCursors, readFence, readState } from './state_store';
+import { advanceCursors, readCursors, readFence } from './state_store';
 import type { WakeSignal } from './wake_signal';
 
 const EVENT_FIELDS = ['topic', 'publisher', 'event_id', 'accepted_at', 'data_json'];
@@ -140,10 +140,10 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
           // Always a fresh checkpoint, sampled first: the long-poll is only a wake signal.
           const checkpoint = await readCheckpoint(client);
           const { uuid: indexUuid } = await readEventsIndex(client);
-          // Only cluster scope has cursors; the fence is read for every key.
+          // Only cluster scope has cursors; the fence is read once, after SEARCH.
           const saved = ids.filter((id) => config.keys.get(id)?.cluster);
-          const { cursors, fence } = await readState(client, saved, indexUuid);
-          return { ...facts, reads: { checkpoint, indexUuid, cursors, retentionFence: fence } };
+          const cursors = await readCursors(client, saved);
+          return { ...facts, reads: { checkpoint, indexUuid, cursors } };
         } catch (error) {
           // A missing index or an alias that is not one log is not retried: every key stops (§13).
           if (indexMissing(error)) return { ...facts, storageLost: errorMessage(error) };
@@ -167,7 +167,8 @@ export const loopActions = (deps: LoopActionDeps): LoopActions => {
         const items =
           (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ??
           response.docs;
-        // Bracket: the pages belong to this events index and no deletion passed their start.
+        // Bracket: the pages belong to this events index, and cleanup raises the fence before
+        // deleting, so any deletion that could affect the search is visible in the fence read now.
         const [indexUuidAfter, retentionFence] = await Promise.all([
           readEventsIndex(client).then(({ uuid }) => uuid, noEventsIndex),
           readFence(client, indexUuid),

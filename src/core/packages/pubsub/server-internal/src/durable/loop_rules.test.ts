@@ -153,28 +153,10 @@ describe('validate', () => {
       { position: 4 },
     ],
     [
-      'fence passed',
-      record(),
-      cursor(4),
-      { retentionFence: 8 },
-      0,
-      'lost',
-      {
-        position: 4,
-        work: {
-          kind: 'lost',
-          id: C,
-          indexUuid: 'u1',
-          lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 8 },
-        },
-      },
-    ],
-    ['at the fence', record(), cursor(8), { retentionFence: 8 }, 0, 'read', { position: 8 }],
-    [
-      'a reported loss not saved yet is not reported again',
+      'a reported loss not saved yet advances position via scan',
       record({ scan: scanAt(8), dirty: 'reportedLost' }),
       cursor(4),
-      { retentionFence: 8 },
+      {},
       0,
       'read',
       { position: 8 },
@@ -207,7 +189,7 @@ describe('validate', () => {
       { reason: expect.stringMatching(/above the checkpoint/) },
     ],
   ])('%s', (_, r, c, overrides, now, type, fields) => {
-    expect(validate(C, r, c, reads(overrides), now, timings)).toEqual({ type, ...fields });
+    expect(validate(r, c, reads(overrides), now, timings)).toEqual({ type, ...fields });
   });
 });
 
@@ -271,10 +253,40 @@ describe('planPages', () => {
     expect(pages.work[0]).toMatchObject({ scannedTo: 4 + PAGE_SIZE });
   });
 
+  it('delivers the page when the fence is at or below the start', () => {
+    expect(plan([ok()], 'u1', 4)).toEqual({
+      work: [
+        {
+          kind: 'events',
+          id: C,
+          indexUuid: 'u1',
+          events: [event(5), event(7)],
+          scannedTo: 10,
+          attempt: 2,
+        },
+      ],
+      scanned: new Map([[N, 10]]),
+      more: false,
+      failure: undefined,
+    });
+  });
+
+  it('reports history loss for every key in the group when the fence passed the start, discarding the page', () => {
+    const lost = { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 } as const;
+    expect(plan([ok([event(7)])], 'u1', 6)).toEqual({
+      work: [
+        { kind: 'lost', id: C, indexUuid: 'u1', lost },
+        { kind: 'lost', id: N, indexUuid: 'u1', lost },
+      ],
+      scanned: new Map(),
+      more: false,
+      failure: undefined,
+    });
+  });
+
   it.each<[string, SearchItem[], string | undefined, number, object]>([
     ['the events index UUID changed', [ok()], 'u2', -1, { work: [], more: true }],
     ['the events index is gone', [ok()], undefined, -1, { work: [], more: true }],
-    ['a deletion passed the start', [ok()], 'u1', 5, { work: [], more: true }],
     [
       'the sub-search failed',
       [{ ok: false, error: 'shard failure' }],

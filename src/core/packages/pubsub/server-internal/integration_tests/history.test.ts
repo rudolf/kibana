@@ -9,12 +9,15 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
+import { loggerMock } from '@kbn/logging-mocks';
+import { runCleanup } from '../src/durable/cleanup';
 import {
   durableKey,
   EVENTS_CONCRETE_INDEX,
   EVENTS_INDEX,
   STATE_CONCRETE_INDEX,
   STATE_INDEX,
+  systemClock,
 } from '../src/durable/constants';
 import { readEventsIndex } from '../src/durable/indices';
 import { cursorId, fenceId } from '../src/durable/state_store';
@@ -105,7 +108,7 @@ describe('durable pubsub history loss', () => {
     expect(await fenceOf()).toBe(0);
   });
 
-  it('fences, deletes, calls onHistoryLost, then continues from the fence', async () => {
+  it('consumer already behind: fences, deletes, detects loss after the search, calls onHistoryLost, then continues from the fence', async () => {
     const log: Delivery[] = [];
     const lost: PubSubHistoryLost[] = [];
     const sub = (name: string) => recordingSubscription(name, 'test.c', log, { lost });
@@ -120,9 +123,79 @@ describe('durable pubsub history loss', () => {
     await waitFor(async () => (await remainingIds()).length === 3);
     expect(await fenceOf()).toBe(9);
 
-    await node({ name: 'a2', subscriptions: [sub('a2')] });
+    const reader = await node({ name: 'a2', subscriptions: [sub('a2')] });
     await waitFor(() => idsOf(log, 'test.c').length >= 3);
     expect(lost).toEqual([{ reason: 'retention', fromSeqNo: 0, toSeqNo: 9 }]);
+    expect(idsOf(log, 'test.c')).toEqual(range(3, 'new'));
+    // Fence was read after the search, not in READ.
+    expect(reader.calls.get('fleet.msearch')).toBeGreaterThanOrEqual(2);
+    expect(reader.calls.get('get')).toBeGreaterThanOrEqual(2);
+  });
+
+  it('cleanup deletes during the search: fence read after the search reports history loss, nothing skipped', async () => {
+    const log: Delivery[] = [];
+    const lost: PubSubHistoryLost[] = [];
+    // Create storage and the cluster-scope cursor at -1, then stop so nothing consumes yet.
+    const init = await node({
+      name: 'init',
+      subscriptions: [recordingSubscription('init', 'test.c', log, { lost })],
+    });
+    await init.runtime.stop();
+
+    // Publish 5 expired events and 3 fresh events; cleanup has not run yet (fence is -1).
+    const pub = await node({ name: 'pub', backgroundTasks: false, subscriptions: [] });
+    for (const id of range(5, 'old')) {
+      await publish(pub, id, {}, { acceptedAt: daysAgo(10) });
+    }
+    for (const id of range(3, 'new')) await publish(pub, id);
+    await client.indices.refresh({ index: EVENTS_INDEX });
+    expect(await fenceOf()).toBe(-1);
+
+    // Intercept the reader's first `fleet.msearch` so cleanup fences and deletes the 5 expired
+    // events right during the search (after READ already completed with no fence read).
+    let cleanedDuringSearch = false;
+    const fleet = new Proxy(client.fleet, {
+      get(target, prop) {
+        const value: unknown = Reflect.get(target, prop);
+        if (prop === 'msearch' && typeof value === 'function') {
+          return async (...args: unknown[]) => {
+            if (!cleanedDuringSearch) {
+              cleanedDuringSearch = true;
+              const res = await runCleanup({
+                client,
+                logger: loggerMock.create(),
+                clock: systemClock,
+                retention: 7 * DAY,
+                budget: 10_000,
+              });
+              expect(res).toEqual({ deleted: 5, stopped: 'done' });
+              await client.indices.refresh({ index: EVENTS_INDEX });
+            }
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return value;
+      },
+    });
+    const intercepted = new Proxy(client, {
+      get(target, prop) {
+        return prop === 'fleet' ? fleet : Reflect.get(target, prop);
+      },
+    });
+
+    const reader = createNode({
+      name: 'reader',
+      client: intercepted,
+      subscriptions: [recordingSubscription('reader', 'test.c', log, { lost })],
+      // Disable background cleanup on the reader so only our mid-search cleanup runs.
+      tuning: { cleanupInterval: 600_000 },
+    });
+    nodes.push(reader);
+    expect(await reader.runtime.start()).toBe(true);
+
+    await waitFor(() => idsOf(log, 'test.c').length >= 3);
+    expect(cleanedDuringSearch).toBe(true);
+    expect(lost).toEqual([{ reason: 'retention', fromSeqNo: 0, toSeqNo: 4 }]);
     expect(idsOf(log, 'test.c')).toEqual(range(3, 'new'));
   });
 

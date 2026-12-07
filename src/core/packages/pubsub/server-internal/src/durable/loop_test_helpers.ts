@@ -52,6 +52,5 @@ export const reads = (overrides: Partial<Reads> = {}): Reads => ({
   indexUuid: 'u1',
   // Only the cluster-scope key has a cursor.
   cursors: new Map([[C, cursor(4)]]),
-  retentionFence: -1,
   ...overrides,
 });

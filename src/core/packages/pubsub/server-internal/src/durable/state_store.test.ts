@@ -8,7 +8,8 @@
  */
 
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { advanceCursors, ensureCursor } from './state_store';
+import { StorageLost } from './indices';
+import { advanceCursors, ensureCursor, readCursors, readFence } from './state_store';
 
 describe('ensureCursor', () => {
   it('creates a cursor if absent and leaves an existing one untouched', async () => {
@@ -44,5 +45,42 @@ describe('advanceCursors', () => {
     ]);
     expect(await advanceCursors(client, [])).toEqual([]);
     expect(client.bulk).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('readCursors / readFence', () => {
+  it('skips mget when no keys are requested and reads only cursor docs otherwise', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    expect(await readCursors(client, [])).toEqual(new Map());
+    expect(client.mget).not.toHaveBeenCalled();
+
+    client.mget.mockResolvedValue({
+      docs: [{ found: true, _source: { type: 'cursor', index_uuid: 'u1', seq_no: 5 } }],
+    } as never);
+    const cursors = await readCursors(client, ['p.c:orders']);
+    expect(client.mget).toHaveBeenCalledWith({
+      index: '.kibana_pubsub_state',
+      ids: ['cursor:p.c:orders'],
+    });
+    expect(cursors).toEqual(
+      new Map([['p.c:orders', { type: 'cursor', index_uuid: 'u1', seq_no: 5 }]])
+    );
+  });
+
+  it('reads the fence, defaults missing to -1, and throws StorageLost when the state index is missing', async () => {
+    const client = elasticsearchClientMock.createElasticsearchClient();
+    client.get.mockResolvedValueOnce({ found: false } as never);
+    expect(await readFence(client, 'u1')).toBe(-1);
+
+    client.get.mockResolvedValueOnce({
+      found: true,
+      _source: { type: 'fence', seq_no: 8 },
+    } as never);
+    expect(await readFence(client, 'u1')).toBe(8);
+
+    client.get.mockResolvedValueOnce({
+      error: { type: 'index_not_found_exception', reason: 'no such index' },
+    } as never);
+    await expect(readFence(client, 'u1')).rejects.toThrow(StorageLost);
   });
 });

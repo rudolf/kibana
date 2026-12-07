@@ -101,12 +101,11 @@ export interface Group {
   readonly keys: ReadonlyArray<{ readonly id: string; readonly topic: string }>;
 }
 
-/** READ's samples: the checkpoint first, then the events index UUID, then cursors and fence. */
+/** READ's samples: the checkpoint first, then the events index UUID, then cursors. */
 export interface Reads {
   readonly checkpoint: number;
   readonly indexUuid: string;
   readonly cursors: ReadonlyMap<string, CursorDoc>;
-  readonly retentionFence: number;
 }
 
 export type SearchItem =
@@ -171,8 +170,6 @@ export type LoopState =
       readonly phase: 'SEARCH';
       readonly reads: Reads;
       readonly groups: readonly Group[];
-      /** Work already known from READ (history loss). */
-      readonly work: readonly Work[];
     })
   | (Base & {
       readonly phase: 'DELIVER';

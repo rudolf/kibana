@@ -74,16 +74,15 @@ export const ensureCursor = async (
   });
 };
 
-/** Realtime read of cursors and one fence. Missing docs are absent from the maps. */
-export const readState = async (
+/** Realtime read of cursors. Missing docs are absent from the map. */
+export const readCursors = async (
   client: ElasticsearchClient,
-  keys: readonly string[],
-  uuid: string
-): Promise<{ cursors: Map<string, CursorDoc>; fence: number }> => {
-  const ids = [fenceId(uuid), ...keys.map(cursorId)];
-  const response = await client.mget<CursorDoc | FenceDoc>({ index: STATE_INDEX, ids });
+  keys: readonly string[]
+): Promise<Map<string, CursorDoc>> => {
   const cursors = new Map<string, CursorDoc>();
-  let fence = -1;
+  if (keys.length === 0) return cursors;
+  const ids = keys.map(cursorId);
+  const response = await client.mget<CursorDoc>({ index: STATE_INDEX, ids });
   response.docs.forEach((doc, i) => {
     if ('error' in doc) {
       const message = `Reading "${ids[i]}" failed: ${doc.error.reason}`;
@@ -91,16 +90,11 @@ export const readState = async (
         ? new StorageLost(message)
         : new Error(message);
     }
-    if (!doc.found || !doc._source) {
-      return;
-    }
-    if (i === 0) {
-      fence = doc._source.seq_no;
-    } else {
-      cursors.set(keys[i - 1], doc._source as CursorDoc);
+    if (doc.found && doc._source) {
+      cursors.set(keys[i], doc._source);
     }
   });
-  return { cursors, fence };
+  return cursors;
 };
 
 /** Realtime read of `fence:<uuid>`; −1 if missing. */
@@ -109,6 +103,13 @@ export const readFence = async (client: ElasticsearchClient, uuid: string): Prom
     { index: STATE_INDEX, id: fenceId(uuid) },
     { ignore: [404] }
   );
+  const error = (doc as { error?: { type?: string; reason?: string } } | undefined)?.error;
+  if (error) {
+    const message = `Reading "${fenceId(uuid)}" failed: ${error.reason}`;
+    throw error.type === 'index_not_found_exception'
+      ? new StorageLost(message)
+      : new Error(message);
+  }
   return doc.found && doc._source ? doc._source.seq_no : -1;
 };
 

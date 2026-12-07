@@ -47,10 +47,10 @@ node without the background-tasks role writes only the events it publishes.
 
 | `DurableLog.tla` | Code |
 |---|---|
-| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `loopActions.read`: admission and settlement facts, then the checkpoint, the events index UUID, the cursors and the fence, in that order |
+| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `loopActions.read`: admission and settlement facts, then the checkpoint, the events index UUID, and the cluster-scope cursors (no fence read) |
 | `READFold` | `read` in `loop_machine.ts`, with `admitRead` and `validate` |
-| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `loopActions.search`: the pages, then the events index UUID and the fence again |
-| `SEARCHFold` | `searched`, with `planPages` |
+| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `loopActions.search`: the pages, then the events index UUID and the retention fence (the single fence read) |
+| `SEARCHFold` | `searched`, with `planPages`: `F <= start` delivers the page; `F > start` reports history loss `start+1..F` and re-searches from `F` |
 | `DELIVERInvoke`, `DELIVERComplete`, `DELIVERFail` | `deliverEvents` in `deliver.ts`: outcome `handled` or `failed` |
 | `DELIVERReportStart`, `DELIVERReportDone` | `reportLost`: outcome `reportedLost` with its `recoveryTarget` |
 | `DELIVERFold` | `delivered`, with `fold` |

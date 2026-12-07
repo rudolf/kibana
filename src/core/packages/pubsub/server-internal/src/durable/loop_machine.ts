@@ -99,7 +99,6 @@ const read = (
   now: number
 ): LoopStep => {
   const keys = new Map<string, KeyRecord>();
-  const work: Work[] = [];
   const behind: Array<{ id: string; topic: string; position: number }> = [];
   const stopped: Array<{ id: string; reason: string }> = [];
   const stuck: string[] = [];
@@ -128,7 +127,7 @@ const read = (
         const knownSavedPosition = Math.max(record.knownSavedPosition, cursor.seq_no);
         record = { ...record, knownSavedPosition };
       }
-      const checked = validate(id, record, cursor, reads, now, config.timings);
+      const checked = validate(record, cursor, reads, now, config.timings);
       if (checked.type === 'stop') {
         stopped.push({ id, reason: checked.reason });
         record = stop(record, checked.reason);
@@ -138,8 +137,7 @@ const read = (
         // Validation alone clears AHEAD and an expired BACKOFF, whatever SEARCH does next.
         const scan = { indexUuid: reads.indexUuid, position: checked.position };
         record = { ...record, scan, status: { type: 'READY' } };
-        if (checked.type === 'lost') work.push(checked.work);
-        else if (checked.position < reads.checkpoint) {
+        if (checked.position < reads.checkpoint) {
           behind.push({ id, topic: info.topic, position: checked.position });
         }
       }
@@ -150,13 +148,12 @@ const read = (
   const event: LoopEvent = { stopped, stuck, replays };
   const groups = groupByStart(behind);
   if (reads && groups.length > 0) {
-    return go({ phase: 'SEARCH', keys, errors, reads, groups, work }, event);
+    return go({ phase: 'SEARCH', keys, errors, reads, groups }, event);
   }
-  if (work.length > 0) return go({ phase: 'DELIVER', keys, errors, work, more: false }, event);
   return toCommit({ ...state, keys }, {}, event);
 };
 
-/** SEARCHFold: the bracket, then pages become work and empty pages scan ahead. */
+/** SEARCHFold: the bracket, then pages become work (events or history loss) and empty pages scan ahead. */
 const searched = (state: StateOf<'SEARCH'>, result: ResultOf<'searched'>): LoopStep => {
   const { groups, reads, errors } = state;
   const attemptOf = (id: string) => (state.keys.get(id)?.attempts ?? 0) + 1;
@@ -169,8 +166,7 @@ const searched = (state: StateOf<'SEARCH'>, result: ResultOf<'searched'>): LoopS
       keys.set(id, { ...record, scan: { ...record.scan, position } });
     }
   }
-  const work = [...state.work, ...pages.work];
-  const { more, failure } = pages;
+  const { work, more, failure } = pages;
   if (work.length === 0) return toCommit({ ...state, keys }, { more, failure });
   return go({ phase: 'DELIVER', keys, errors, work, more, failure });
 };
