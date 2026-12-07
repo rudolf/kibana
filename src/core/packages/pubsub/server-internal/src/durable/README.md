@@ -88,13 +88,13 @@ build the timings the runtime reads, so a derived value cannot be set on its own
 | `heartbeatInterval` (H) | knob, 10s | How often a node reads the view and heartbeats |
 | `handlerTimeout` | knob, 5s | Handler contract: a slower handler is abandoned |
 | `selfLivenessTimeout` | derived, 2H | A node starts no handler without a heartbeat acknowledged this recently |
-| `peerLivenessTimeout` | derived, 3H | A peer silent this long is dead; one H more, so a cut-off node has stopped itself first |
+| `peerLivenessTimeout` | derived, 2H + max(H, longest DELIVER + its write); 3H with the defaults | A peer silent this long is dead; by then a cut-off node has stopped itself and finished what it had started |
 | `joinWait` | derived, 20.5s | H + `REFRESH_BUDGET` + `DRAIN_BUDGET` + `handlerTimeout` + `COMMIT_MARGIN` + `HANDOFF_SLACK` |
 | `REFRESH_BUDGET` | fixed, 1s | The refresh interval of the indices: a view shows a heartbeat within it |
 | `DRAIN_BUDGET` | fixed, 1.5s | DELIVER starts nothing later than this, so a step lasts at most this plus `handlerTimeout` |
 | `COMMIT_MARGIN` | fixed, 0.5s | A cursor write on a healthy Elasticsearch |
 | `HANDOFF_SLACK` | fixed, 2.5s | Delays the budgets leave out: request latency, event-loop lag, a slow refresh or write |
-| `Tuning` (16 values) | fixed | Backoffs, lazy persistence, cleanup, graces, the long-poll. No relation a value could break (`timingsFor` checks the one bound, `staleDocAge` ≥ 3H); tests shorten them |
+| `Tuning` (16 values) | fixed | Backoffs, lazy persistence, cleanup, graces, the long-poll. No relation a value could break (`timingsFor` checks the one bound, `staleDocAge` ≥ `peerLivenessTimeout`; the touch interval is capped at a quarter of the retention by `touchIntervalFor`); tests shorten them |
 
 `DRAIN_BUDGET` is fixed rather than a fraction of `handlerTimeout`: it trades events per cycle
 against how long positions stay unsaved, which does not depend on how long one handler may

@@ -51,6 +51,6 @@ Operations:
   regresses, affected consumers stop with an error (they do not retry). Restore both indices or
   delete both, then restart Kibana.
 - Node-scope positions not touched for longer than retention are deleted by cleanup (running
-  nodes touch theirs at least hourly); a `kibana.uuid` returning after that starts at the newest
+  nodes touch theirs at least hourly, and at least four times per retention); a `kibana.uuid` returning after that starts at the newest
   event.
 - Unsupported: duplicated `kibana.uuid` (cloned data directories).

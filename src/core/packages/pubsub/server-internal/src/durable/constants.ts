@@ -68,10 +68,10 @@ export interface DerivedTimings {
    */
   readonly selfLivenessTimeout: number;
   /**
-   * 3H: a peer whose heartbeat `_seq_no` has not changed for this long is dead. One interval
-   * more than `selfLivenessTimeout`, so a cut-off node has stopped starting handlers before a
-   * peer takes its keys. It has also finished, if a DELIVER and its cursor write fit in one
-   * interval (they do with the defaults); otherwise its last events may be handled twice.
+   * A peer whose heartbeat `_seq_no` has not changed for this long is dead: `selfLivenessTimeout`
+   * plus one interval, or plus the longest DELIVER and its cursor write if that is longer (3H
+   * with the defaults). A cut-off node has then stopped starting handlers, and finished the ones
+   * it had started, before a peer takes its keys.
    */
   readonly peerLivenessTimeout: number;
   /**
@@ -111,7 +111,10 @@ export const TUNING = Object.freeze({
   backpressureCap: 60_000,
   /** A position above the checkpoint for longer (a primary failover is brief) stops the key. */
   failoverGrace: 60_000,
-  /** Node-scope cursors are touched this often, so cleanup can tell abandoned ones. */
+  /**
+   * Node-scope cursors are touched this often, so cleanup can tell abandoned ones; never less
+   * often than a quarter of the retention (`touchIntervalFor`).
+   */
   touchInterval: 3600_000,
   /** A key failing or hung this long without progress is logged, again after each interval. */
   noProgressWarning: 30 * 60_000,
@@ -137,7 +140,9 @@ export const timingsFor = (
   tuning: Partial<Tuning> = {}
 ): DurableTimings => {
   const { heartbeatInterval, handlerTimeout } = knobs;
-  const peerLivenessTimeout = 3 * heartbeatInterval;
+  const selfLivenessTimeout = 2 * heartbeatInterval;
+  const lastWork = DRAIN_BUDGET + handlerTimeout + COMMIT_MARGIN;
+  const peerLivenessTimeout = selfLivenessTimeout + Math.max(heartbeatInterval, lastWork);
   const tuned: Tuning = { ...TUNING, ...tuning };
   const { staleDocAge } = tuned;
   if (heartbeatInterval <= REFRESH_BUDGET) {
@@ -147,13 +152,15 @@ export const timingsFor = (
   if (handlerTimeout <= 0) throw new Error('handlerTimeout must be positive');
   if (peerLivenessTimeout > staleDocAge) {
     // Otherwise the doc of a live peer could be taken for a crash leftover.
-    throw new Error(`heartbeatInterval must be at most ${staleDocAge / 3}ms`);
+    throw new Error(
+      `peerLivenessTimeout (${peerLivenessTimeout}ms) must be at most staleDocAge (${staleDocAge}ms)`
+    );
   }
   return {
     ...tuned,
     heartbeatInterval,
     handlerTimeout,
-    selfLivenessTimeout: 2 * heartbeatInterval,
+    selfLivenessTimeout,
     peerLivenessTimeout,
     joinWait:
       heartbeatInterval +
@@ -166,6 +173,13 @@ export const timingsFor = (
 };
 
 export const DEFAULT_TIMINGS: DurableTimings = timingsFor();
+
+/**
+ * How often node-scope cursors are touched: at least four times per retention, so cleanup, which
+ * collects cursors untouched for longer than the retention, never takes a live one.
+ */
+export const touchIntervalFor = ({ touchInterval }: DurableTimings, retention: number): number =>
+  Math.min(touchInterval, Math.floor(retention / 4));
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;

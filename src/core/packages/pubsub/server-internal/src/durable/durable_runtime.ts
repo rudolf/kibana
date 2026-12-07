@@ -17,6 +17,7 @@ import {
   errorMessage,
   SLOW_COMMIT_WARNING,
   SLOW_DELIVER_WARNING,
+  touchIntervalFor,
   type Clock,
   type DurableTimings,
 } from './constants';
@@ -191,7 +192,7 @@ export class DurableRuntime {
     const nodeKeys = this.nodeKeys();
     if (nodeKeys.length > 0) {
       const touch = () => touchCursors(client, nodeKeys, new Date(clock.wall()).toISOString());
-      const delay = () => timings.touchInterval;
+      const delay = () => touchIntervalFor(timings, this.options.retention);
       void repeat(touch, { delay, sleep, signal, onError: warn('touching node positions') });
     }
     if (this.specs.size === 0) return;

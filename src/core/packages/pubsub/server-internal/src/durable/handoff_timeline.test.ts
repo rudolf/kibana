@@ -18,6 +18,7 @@ import {
   REFRESH_INTERVAL,
   SLOW_COMMIT_WARNING,
   timingsFor,
+  touchIntervalFor,
   TUNING,
   type DurableTimings,
   type TimingKnobs,
@@ -151,6 +152,12 @@ describe('timingsFor', () => {
     });
   });
 
+  it('touches node-scope cursors at least four times per retention', () => {
+    expect(touchIntervalFor(DEFAULT_TIMINGS, 7 * 24 * 3600_000)).toBe(TUNING.touchInterval);
+    expect(touchIntervalFor(DEFAULT_TIMINGS, 3600_000)).toBe(900_000);
+    expect(touchIntervalFor(DEFAULT_TIMINGS, 60_000)).toBe(15_000);
+  });
+
   it('lets tuning be scaled, never what is derived', () => {
     const tuned = timingsFor(DEFAULT_KNOBS, { minCycleInterval: 100 });
     expect(tuned).toEqual({ ...DEFAULT_TIMINGS, minCycleInterval: 100 });
@@ -167,7 +174,12 @@ describe('timingsFor', () => {
       /above the refresh/,
     ],
     ['a handler timeout of zero', 10_000, 0, /must be positive/],
-    ['a heartbeat interval that makes live peers look stale', 101_000, 5_000, /at most 100000ms/],
+    [
+      'a heartbeat interval that makes live peers look stale',
+      101_000,
+      5_000,
+      /at most staleDocAge/,
+    ],
   ])('rejects %s', (_, heartbeatInterval, handlerTimeout, message) => {
     expect(() => timingsFor({ heartbeatInterval, handlerTimeout })).toThrow(message);
   });
@@ -177,9 +189,13 @@ describe('timingsFor', () => {
       for (const handlerTimeout of [100, 1_000, 5_000, 30_000, 120_000]) {
         const timings = timingsFor({ heartbeatInterval, handlerTimeout });
         const { selfLivenessTimeout, peerLivenessTimeout, joinWait } = timings;
-        // A node tolerates one missed heartbeat, and stops itself before its peers give up on it.
+        // A node tolerates one missed heartbeat, and stops itself, and finishes what it had
+        // started, before its peers give up on it.
         expect(selfLivenessTimeout).toBe(2 * heartbeatInterval);
-        expect(peerLivenessTimeout - selfLivenessTimeout).toBe(heartbeatInterval);
+        const lastWork = DRAIN_BUDGET + handlerTimeout + COMMIT_MARGIN;
+        expect(peerLivenessTimeout - selfLivenessTimeout).toBe(
+          Math.max(heartbeatInterval, lastWork)
+        );
         // The join wait covers a view interval, the refresh, and the old owner's longest work.
         const { deadline, handlerTimeout: timeout } = deliverLimits(timings);
         expect(joinWait - HANDOFF_SLACK).toBe(
@@ -197,9 +213,9 @@ describe('timingsFor', () => {
     // The long-poll request is given longer than the poll, and the poll stays below the
     // default request timeout.
     expect(TUNING.longPollTimeout + LONG_POLL_MARGIN).toBeLessThanOrEqual(30_000);
-    // With the defaults a cut-off node also finishes its work in the interval between its
-    // own liveness timeout and its peers': a crash-failover then replays nothing either.
+    // With the defaults the last DELIVER fits in one interval, so peer liveness stays 3H.
     expect(DRAIN_BUDGET + DEFAULT_KNOBS.handlerTimeout + COMMIT_MARGIN).toBeLessThanOrEqual(H);
+    expect(DEFAULT_TIMINGS.peerLivenessTimeout).toBe(3 * H);
   });
 });
 
