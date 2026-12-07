@@ -35,7 +35,7 @@ describe('event store', () => {
       duplicate: false,
     });
     expect(client.create).toHaveBeenCalledWith({
-      index: '.kibana-pubsub-events',
+      index: '.kibana_pubsub_events',
       id: eventDocId('orders', 'test', 'x'),
       document: expect.objectContaining({ event_id: 'x', data_json: input.serializedData }),
       require_alias: true,

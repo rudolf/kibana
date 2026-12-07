@@ -15,7 +15,7 @@ describe('ensureCursor', () => {
     const client = elasticsearchClientMock.createElasticsearchClient();
     await ensureCursor(client, { key: 'p.c:orders', uuid: 'u1', seqNo: 7 });
     expect(client.update).toHaveBeenCalledWith({
-      index: '.kibana-pubsub-state',
+      index: '.kibana_pubsub_state',
       id: 'cursor:p.c:orders',
       require_alias: true,
       retry_on_conflict: 3,

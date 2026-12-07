@@ -22,7 +22,7 @@ const setup = () => {
   const client = elasticsearchClientMock.createElasticsearchClient();
   client.fleet.globalCheckpoints.mockResolvedValue({ global_checkpoints: [10], timed_out: false });
   client.indices.getSettings.mockResolvedValue({
-    '.kibana-pubsub-events-1': {
+    '.kibana_pubsub_events_001': {
       settings: { 'index.uuid': 'u1', 'index.number_of_shards': '1' },
     },
   } as never);
@@ -72,7 +72,7 @@ describe('loopActions.read', () => {
     client.indices.getSettings.mockRejectedValue(responseError(404, 'index_not_found_exception'));
     expect(await actions.read(keys)()).toMatchObject({
       type: 'read',
-      storageLost: 'index ".kibana-pubsub-events" is missing',
+      storageLost: 'index ".kibana_pubsub_events" is missing',
     });
     client.fleet.globalCheckpoints.mockRejectedValue(
       responseError(404, 'index_not_found_exception')
@@ -89,7 +89,7 @@ describe('loopActions.read', () => {
     client.indices.getSettings.mockResolvedValue({ a: entry, b: entry } as never);
     expect(await actions.read(keys)()).toMatchObject({
       type: 'read',
-      storageLost: '".kibana-pubsub-events" must resolve to exactly one index, not to a, b',
+      storageLost: '".kibana_pubsub_events" must resolve to exactly one index, not to a, b',
     });
   });
 
@@ -115,7 +115,7 @@ describe('loopActions.read, node scope', () => {
     const { client, actions, keys } = setup();
     const result = await actions.read(keys)();
     expect(client.mget).toHaveBeenCalledWith({
-      index: '.kibana-pubsub-state',
+      index: '.kibana_pubsub_state',
       ids: ['fence:u1', `cursor:${C}`],
     });
     expect(result).toMatchObject({ reads: { cursors: new Map([[C, expect.anything()]]) } });
@@ -130,7 +130,7 @@ describe('loopActions.read, node scope', () => {
     expect(await actions.read(keys)()).toMatchObject({
       reads: { checkpoint: 10, generation: 'u1', retentionFence: 2, cursors: new Map() },
     });
-    expect(client.mget).toHaveBeenCalledWith({ index: '.kibana-pubsub-state', ids: ['fence:u1'] });
+    expect(client.mget).toHaveBeenCalledWith({ index: '.kibana_pubsub_state', ids: ['fence:u1'] });
   });
 });
 

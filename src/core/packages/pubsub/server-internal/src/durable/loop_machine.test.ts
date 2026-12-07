@@ -407,7 +407,7 @@ describe('loopModel: per-key effects', () => {
       admitted: OWNED,
       settled: NONE,
       at: NOW,
-      storageLost: 'index ".kibana-pubsub-events" is missing',
+      storageLost: 'index ".kibana_pubsub_events" is missing',
     };
     const next = step({ ...states.READ, keys }, output);
     expect(next.state.phase).toBe('COMMIT');

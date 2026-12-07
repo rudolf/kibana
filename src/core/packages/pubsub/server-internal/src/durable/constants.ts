@@ -8,8 +8,11 @@
  */
 
 /** Aliases; every write uses `require_alias` so nothing is auto-created. */
-export const EVENTS_INDEX = '.kibana-pubsub-events';
-export const STATE_INDEX = '.kibana-pubsub-state';
+export const EVENTS_INDEX = '.kibana_pubsub_events';
+export const STATE_INDEX = '.kibana_pubsub_state';
+/** Fixed concrete system-index names behind the aliases (match ES's `.kibana_*` pattern). */
+export const EVENTS_CONCRETE_INDEX = `${EVENTS_INDEX}_001`;
+export const STATE_CONCRETE_INDEX = `${STATE_INDEX}_001`;
 
 /**
  * Timings (ms). None of them is needed for safety: whatever their values, no event is skipped

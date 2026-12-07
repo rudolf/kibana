@@ -8,7 +8,7 @@
  */
 
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { EVENTS_INDEX } from './constants';
+import { EVENTS_CONCRETE_INDEX, EVENTS_INDEX } from './constants';
 import type { StoredEvent } from './event_store';
 
 /** A durable effect on the scripted store, in the order it happened. */
@@ -47,7 +47,7 @@ export interface ScriptedStore {
 export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) => {
   const store: ScriptedStore = {
     uuid: 'u1',
-    index: `${EVENTS_INDEX}-g1`,
+    index: EVENTS_CONCRETE_INDEX,
     primaryTerm: 1,
     checkpoint: -1,
     events: [],
@@ -171,13 +171,13 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
 };
 
 /**
- * Replaces the log with a new generation holding `count` events. They reuse the ids, sequence
- * numbers and primary term of the old generation's first events: only the index tells them apart.
+ * Replaces the log with a new generation holding `count` events under the same fixed concrete
+ * name (`.kibana_pubsub_events_001`): only the index UUID tells them apart.
  */
 export const replaceLog = (store: ScriptedStore, count: number, acceptedAt: string): void => {
   const generation = Number(store.uuid.slice(1)) + 1;
   store.uuid = `u${generation}`;
-  store.index = `${EVENTS_INDEX}-g${generation}`;
+  store.index = EVENTS_CONCRETE_INDEX;
   store.events = [];
   store.checkpoint = -1;
   append(store, count, acceptedAt);

@@ -13,7 +13,8 @@ import {
   type TestKibanaUtils,
 } from '@kbn/core-test-helpers-kbn-server';
 
-const STATE_INDEX = '.kibana-pubsub-state';
+const EVENTS_INDEX = '.kibana_pubsub_events';
+const STATE_INDEX = '.kibana_pubsub_state';
 
 const nodeDocs = async (es: TestElasticsearchUtils): Promise<number> => {
   const client = es.es.getClient();
@@ -51,13 +52,39 @@ describe('durable pubsub wiring in Kibana', () => {
   it('creates the indices and heartbeats on start, and leaves on shutdown', async () => {
     const client = es.es.getClient();
     await waitFor(async () => (await nodeDocs(es)) === 1);
-    // Through the alias; the concrete index is created with it.
-    const indices = await client.indices.get({ index: '.kibana-pubsub-events' });
-    const [name] = Object.keys(indices);
-    expect(name).toMatch(/^\.kibana-pubsub-events-[0-9a-f]{12}$/);
-    const events = indices[name];
+    // Through the aliases; the fixed concrete system indices are created with them.
+    const eventsIndices = await client.indices.get({ index: EVENTS_INDEX });
+    expect(Object.keys(eventsIndices)).toEqual(['.kibana_pubsub_events_001']);
+    const events = eventsIndices['.kibana_pubsub_events_001'];
     expect(events.settings?.index?.number_of_shards).toBe('1');
-    expect(Object.keys(events.aliases ?? {})).toEqual(['.kibana-pubsub-events']);
+    expect(Object.keys(events.aliases ?? {})).toEqual([EVENTS_INDEX]);
+
+    const stateIndices = await client.indices.get({ index: STATE_INDEX });
+    expect(Object.keys(stateIndices)).toEqual(['.kibana_pubsub_state_001']);
+    expect(Object.keys(stateIndices['.kibana_pubsub_state_001'].aliases ?? {})).toEqual([
+      STATE_INDEX,
+    ]);
+
+    // Kibana's internal client can write and read the `.kibana_*` system indices through the alias.
+    const internalClient = kibana!.coreStart.elasticsearch.client.asInternalUser;
+    await internalClient.create({
+      index: EVENTS_INDEX,
+      id: 'wiring-check',
+      require_alias: true,
+      document: {
+        topic: 'wiring',
+        publisher: 'test',
+        event_id: 'wiring-check',
+        accepted_at: new Date().toISOString(),
+        data_json: '{}',
+        data_hash: '0',
+      },
+    });
+    const stored = await internalClient.get<{ event_id: string }>({
+      index: EVENTS_INDEX,
+      id: 'wiring-check',
+    });
+    expect(stored._source?.event_id).toBe('wiring-check');
 
     await kibana?.root.shutdown();
     kibana = undefined;

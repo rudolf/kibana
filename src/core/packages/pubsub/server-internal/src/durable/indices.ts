@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { randomBytes } from 'crypto';
 import type { errors as EsErrors } from '@elastic/elasticsearch';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import { isRetryableEsClientError } from '@kbn/core-elasticsearch-server-utils';
@@ -18,9 +17,11 @@ import type {
 } from '@elastic/elasticsearch/lib/api/types';
 import {
   errorMessage,
+  EVENTS_CONCRETE_INDEX,
   EVENTS_INDEX,
   LONG_POLL_MARGIN,
   REFRESH_INTERVAL,
+  STATE_CONCRETE_INDEX,
   STATE_INDEX,
 } from './constants';
 
@@ -53,8 +54,8 @@ const STATE_MAPPINGS: MappingTypeMapping = {
 
 /**
  * A generation of the log (`DurableLog.tla`: log): the one index behind the events alias. Its
- * `uuid` names it in cursors and fences; its concrete `index` name is never used again by a
- * later generation, so a request sent to that name cannot reach another generation.
+ * `uuid` names it in cursors and fences; its concrete `index` name is fixed
+ * (`.kibana_pubsub_events_001`), so a recreated or restored index keeps the name with a new UUID.
  */
 export interface Generation {
   readonly uuid: string;
@@ -92,32 +93,26 @@ const settings = (serverless: boolean): IndicesIndexSettings =>
         refresh_interval: `${REFRESH_INTERVAL}ms`,
       };
 
-/** A concrete index name for a new generation: never the name of an earlier one. */
-const newIndexName = (alias: string): string => `${alias}-${randomBytes(6).toString('hex')}`;
-
 /**
- * Creates a concrete index together with its alias, in one cluster-state update. The alias
- * names it as its write index, and an alias has at most one: of concurrent creators exactly one
- * succeeds and the others create nothing, which is success here.
+ * Creates a fixed concrete system index together with its alias, in one cluster-state update.
+ * A concurrent creator gets `resource_already_exists_exception`, which is success here.
  */
 const createWithAlias = async (
   client: ElasticsearchClient,
+  index: string,
   alias: string,
   mappings: MappingTypeMapping,
   serverless: boolean
 ): Promise<void> => {
   try {
     await client.indices.create({
-      index: newIndexName(alias),
-      aliases: { [alias]: { is_hidden: true, is_write_index: true } },
+      index,
+      aliases: { [alias]: { is_hidden: true } },
       mappings,
       settings: settings(serverless),
     });
   } catch (error) {
-    const lostRace =
-      errorType(error) === 'illegal_state_exception' &&
-      /more than one write index/.test(errorBody(error)?.reason ?? '');
-    if (!lostRace) {
+    if (errorType(error) !== 'resource_already_exists_exception') {
       throw error;
     }
   }
@@ -245,8 +240,20 @@ export const ensureStorage = async ({
       const storage = classifyStorage(events, state);
       if (storage === 'ready') break;
       if (storage === 'create' && !created) {
-        await createWithAlias(client, STATE_INDEX, STATE_MAPPINGS, serverless);
-        await createWithAlias(client, EVENTS_INDEX, EVENTS_MAPPINGS, serverless);
+        await createWithAlias(
+          client,
+          STATE_CONCRETE_INDEX,
+          STATE_INDEX,
+          STATE_MAPPINGS,
+          serverless
+        );
+        await createWithAlias(
+          client,
+          EVENTS_CONCRETE_INDEX,
+          EVENTS_INDEX,
+          EVENTS_MAPPINGS,
+          serverless
+        );
         created = true;
         continue;
       }

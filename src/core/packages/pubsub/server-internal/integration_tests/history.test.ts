@@ -9,7 +9,13 @@
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
-import { durableKey, EVENTS_INDEX, STATE_INDEX } from '../src/durable/constants';
+import {
+  durableKey,
+  EVENTS_CONCRETE_INDEX,
+  EVENTS_INDEX,
+  STATE_CONCRETE_INDEX,
+  STATE_INDEX,
+} from '../src/durable/constants';
 import { readGeneration } from '../src/durable/indices';
 import { cursorId, fenceId } from '../src/durable/state_store';
 import {
@@ -185,13 +191,14 @@ describe('durable pubsub history loss', () => {
     );
     // Each node waited for the indices to be readable: none failed on them and had to retry.
     expect(started.flatMap(problems)).toEqual([]);
-    // The racing creators converged on one generation: one index per alias, and it is the
-    // alias's write index.
-    for (const alias of [EVENTS_INDEX, STATE_INDEX]) {
-      const indices = await client.indices.get({ index: `${alias}-*`, expand_wildcards: 'all' });
-      expect(Object.values(indices).map(({ aliases }) => aliases)).toEqual([
-        { [alias]: { is_hidden: true, is_write_index: true } },
-      ]);
+    // The racing creators converged on the fixed concrete system indices behind their aliases.
+    for (const [alias, concrete] of [
+      [EVENTS_INDEX, EVENTS_CONCRETE_INDEX],
+      [STATE_INDEX, STATE_CONCRETE_INDEX],
+    ]) {
+      const indices = await client.indices.get({ index: `${alias}_*`, expand_wildcards: 'all' });
+      expect(Object.keys(indices)).toEqual([concrete]);
+      expect(indices[concrete].aliases).toEqual({ [alias]: { is_hidden: true } });
     }
     await publish(started[0], 'e0');
     await waitFor(() => idsOf(log, 'test.c').includes('e0'));

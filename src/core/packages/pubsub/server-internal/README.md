@@ -4,7 +4,7 @@ Pub/sub service implementation.
 
 - `in-process` delivery (default): events published on this node, in memory, best effort.
 - Durable topics (`registerTopic(topic, { durable: true })`, experimental, off unless
-  `pubsub.durable.enabled: true`): events are stored in `.kibana-pubsub-events`; every
+  `pubsub.durable.enabled: true`): events are stored in `.kibana_pubsub_events`; every
   subscription sets `scope`. `cluster`: at least once in the cluster, on (usually) one
   background-tasks node. `node`: at least once on every node with the subscription, for
   events stored while that Kibana process runs. Its position is in memory: a node starts at
@@ -40,12 +40,14 @@ correctness: they only change how often an event is handled twice and how soon i
 
 Operations:
 
-- Storage is two aliases, `.kibana-pubsub-events` and `.kibana-pubsub-state`, created together on
-  first use, each over one index with a unique name (`<alias>-<random>`) that is the alias's
-  write index; nodes starting at once end up with one pair. Every write sets `require_alias`, so
-  nothing is auto-created. The exception is cleanup, which deletes expired events from the
-  concrete index it started with: if that index is replaced meanwhile, the deletes find nothing
-  instead of reaching the new one. Startup does not block
+- Storage is two aliases, `.kibana_pubsub_events` and `.kibana_pubsub_state`, created together on
+  first use over fixed concrete system indices (`.kibana_pubsub_events_001` and
+  `.kibana_pubsub_state_001`, matching Elasticsearch's `.kibana_*` pattern); a concurrent creator's
+  `resource_already_exists` is success, so nodes starting at once converge on one pair. Every write
+  sets `require_alias`, so nothing is auto-created. The exception is cleanup, which deletes expired
+  events from the fixed concrete index name after re-checking the events index UUID immediately
+  before the bulk delete: an index replaced in the narrow window between that re-check and the
+  delete is the accepted §13 disaster case. Startup does not block
   Kibana: it waits for both indices to be readable and retries transient Elasticsearch errors a
   few times. If only one of the two exists, and still does after ~30s (another node may be
   creating them), durable pub/sub is disabled on the node at once (logged), without retries. If

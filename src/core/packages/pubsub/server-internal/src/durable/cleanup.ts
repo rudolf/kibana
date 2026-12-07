@@ -86,15 +86,16 @@ const expiredPage = async (
 
 /**
  * Deletes the leading `_seq_no` prefix of expired events (§6), a page at a time, in a fixed order
- * (`DurableLog.tla`: CleanStart, CleanFence, CleanDelete): raise the fence over the page, then
- * delete exact versions. A crash or failure anywhere leaves at most a fence without deletes (a
- * false history-lost signal), never a delete without a fence. Concurrent cleaners are harmless:
- * fences are maxima and deletes are conditional.
+ * (`DurableLog.tla`: CleanIdentity, CleanCheckpoint, CleanSearch, CleanRaise, CleanRecheck,
+ * CleanDelete): raise the fence over the page, re-check the events index UUID, then delete exact
+ * versions. A crash or failure anywhere leaves at most a fence without deletes (a false
+ * history-lost signal), never a delete without a fence. Concurrent cleaners are harmless: fences
+ * are maxima and deletes are conditional.
  *
- * The pass is bound to the generation it starts with: the fence is that generation's, and the
- * checkpoint, the search and the deletes go to its concrete index, by a name no later generation
- * has. If the log is replaced meanwhile, they find no index instead of the new generation
- * (which is how a replacement is noticed: there is no separate `CleanRecheck` read).
+ * Deletes go to the fixed concrete index name (`.kibana_pubsub_events_001`). Re-checking the
+ * events index UUID immediately before the bulk delete stops if the index was replaced meanwhile.
+ * An index replaced in the narrow window between that re-check and the bulk delete applying is
+ * the accepted §13 disaster case (see `Alias` / `ReusedName` in `DurableLog.tla`).
  */
 export const runCleanup = async ({
   client,
@@ -109,8 +110,8 @@ export const runCleanup = async ({
   const { uuid, index } = await readGeneration(client);
   const replaced = (): CleanupResult => {
     logger.error(
-      `Pubsub cleanup stopped: the events index "${index}" (${uuid}) it was cleaning is gone. ` +
-        'No event of another index was deleted.'
+      `Pubsub cleanup stopped: the events index "${index}" (${uuid}) it was cleaning is gone or ` +
+        'was replaced. No event of another index was deleted.'
     );
     return stop('log_replaced');
   };
@@ -124,6 +125,14 @@ export const runCleanup = async ({
     if (page.length === 0) return stop('nothing_expired');
 
     await raiseFence(client, uuid, page[page.length - 1]._seq_no as number);
+    // CleanRecheck: the concrete name is fixed, so confirm the UUID still matches right before
+    // deleting. A replacement between this check and the bulk delete is the accepted §13 disaster.
+    const current = await readGeneration(client).catch((error) => {
+      if (indexMissing(error)) return undefined;
+      throw error;
+    });
+    if (current?.uuid !== uuid) return replaced();
+
     const result = await client.bulk({
       operations: page.map((hit) => ({
         delete: {

@@ -9,7 +9,7 @@
 
 import { loggerMock } from '@kbn/logging-mocks';
 import { expiredPrefix, runCleanup, type CleanupStop } from './cleanup';
-import { CLEANUP_PAGE_SIZE, type Clock } from './constants';
+import { CLEANUP_PAGE_SIZE, EVENTS_CONCRETE_INDEX, type Clock } from './constants';
 import {
   append,
   replaceLog,
@@ -93,7 +93,7 @@ describe('runCleanup', () => {
     expect(client.bulk).toHaveBeenCalledWith({
       operations: [0, 1].map((i) => ({
         delete: {
-          _index: '.kibana-pubsub-events-g1',
+          _index: EVENTS_CONCRETE_INDEX,
           _id: `e${i}`,
           if_seq_no: i,
           if_primary_term: 1,
@@ -137,23 +137,29 @@ describe('runCleanup', () => {
     ['before the checkpoint read', 'fleet.globalCheckpoints'],
     ['before the search', 'fleet.search'],
     ['before the fence is raised', 'update'],
-    ['after the fence is raised', 'bulk'],
+    ['before the UUID re-check', 'recheck'],
   ])(
     'deletes nothing of a new generation when the log is replaced %s',
     async (_, replacedBefore) => {
       const scripted = setup('oo');
       const { client, store } = scripted;
-      // The new generation's events match the old ones in id, sequence number and primary term.
+      // The new generation reuses the fixed concrete name with matching id, seq_no and term.
       let replaced = false;
+      let getSettingsCalls = 0;
       store.fault = (__, api) => {
-        if (api === replacedBefore && !replaced) replaceLog(store, 2, OLD);
-        replaced ||= api === replacedBefore;
+        if (api === 'indices.getSettings') getSettingsCalls += 1;
+        const hit =
+          replacedBefore === 'recheck'
+            ? api === 'indices.getSettings' && getSettingsCalls === 2
+            : api === replacedBefore;
+        if (hit && !replaced) replaceLog(store, 2, OLD);
+        replaced ||= hit;
         return undefined;
       };
       await expect(run(scripted)).resolves.toEqual({ deleted: 0, stopped: 'log_replaced' });
       expect(remaining(store)).toEqual([0, 1]);
       expect(store.writes.filter(({ type }) => type === 'delete')).toEqual([]);
-      // Every request after the generation was read went to its concrete index.
+      // Every request after the generation was read went to the fixed concrete index.
       const targets = [
         ...client.fleet.globalCheckpoints.mock.calls.map(([{ index }]) => index),
         ...client.fleet.search.mock.calls.map(([args]) => args?.index),
@@ -161,11 +167,13 @@ describe('runCleanup', () => {
           operations.map((line) => (line as { delete: { _index: string } }).delete._index)
         ),
       ];
-      expect(new Set(targets)).toEqual(new Set(['.kibana-pubsub-events-g1']));
+      expect(new Set(targets)).toEqual(new Set([EVENTS_CONCRETE_INDEX]));
       expect(logger.error).toHaveBeenCalledWith(
-        expect.stringContaining('".kibana-pubsub-events-g1" (u1) it was cleaning is gone')
+        expect.stringContaining(
+          `"${EVENTS_CONCRETE_INDEX}" (u1) it was cleaning is gone or was replaced`
+        )
       );
-      // The next pass is bound to the new generation and fences it before deleting.
+      // The next pass reads the new UUID and fences it before deleting.
       store.fault = () => undefined;
       await expect(run(scripted)).resolves.toEqual({ deleted: 2, stopped: 'done' });
       expect(unfencedDeletes(store.writes)).toEqual([]);
@@ -225,8 +233,8 @@ describe('runCleanup', () => {
       'never deletes without an earlier fence, whichever call fails %s its effect',
       async (when) => {
         const calls = await callsOfACleanRun();
-        // The generation, then per page: checkpoint, search, fence, deletes.
-        expect(calls).toBe(9);
+        // Initial UUID, then per page: checkpoint, search, fence, UUID re-check, deletes.
+        expect(calls).toBe(11);
         for (let failing = 1; failing <= calls; failing++) {
           const scripted = setup(AGES);
           const { store } = scripted;
@@ -247,20 +255,27 @@ describe('runCleanup', () => {
       }
     );
 
-    it('never deletes from a log it did not fence, whenever the events index is replaced', async () => {
+    it('never deletes from a replacement index when replaced at any call up to the UUID re-check', async () => {
       const calls = await callsOfACleanRun();
       for (let replacedAt = 1; replacedAt <= calls; replacedAt++) {
         const scripted = setup(AGES);
         const { store } = scripted;
-        store.fault = (call) => {
-          // A new generation holding the same events: same ids, sequence numbers and term.
-          if (call === replacedAt) replaceLog(store, CLEANUP_PAGE_SIZE + 4, OLD);
+        let skippedBulkWindow = false;
+        store.fault = (call, api) => {
+          if (call !== replacedAt) return undefined;
+          // Replacement between CleanRecheck and bulk delete is the accepted §13 disaster race.
+          if (api === 'bulk') {
+            skippedBulkWindow = true;
+            return undefined;
+          }
+          replaceLog(store, CLEANUP_PAGE_SIZE + 4, OLD);
           return undefined;
         };
         await run(scripted);
+        if (skippedBulkWindow) continue;
         expect(unfencedDeletes(store.writes)).toEqual([]);
         if (replacedAt > 1) {
-          // Bound to the first generation: nothing of the new one is fenced or deleted.
+          // Caught by CleanRecheck: nothing of the new index is fenced or deleted.
           expect(store.fences.has('u2')).toBe(false);
           expect(store.events).toHaveLength(CLEANUP_PAGE_SIZE + 4);
         }

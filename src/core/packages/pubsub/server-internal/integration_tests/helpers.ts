@@ -72,14 +72,14 @@ export const startEs = async (): Promise<TestEs> => {
   return { client: es.getClient(), stop: () => es.cleanup() };
 };
 
-/** The concrete indices (generations) behind a pubsub alias. */
+/** The concrete indices behind a pubsub alias. */
 export const concreteIndices = async (
   client: ElasticsearchClient,
   alias: string
 ): Promise<string[]> =>
   Object.keys(
     await client.indices.get({
-      index: `${alias}-*`,
+      index: `${alias}_*`,
       expand_wildcards: 'all',
       allow_no_indices: true,
     })

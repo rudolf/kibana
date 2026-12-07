@@ -9,7 +9,7 @@ by a trace checker.
 
 | Term | Meaning |
 |---|---|
-| generation | One index behind the events alias, named by its UUID. Each has a concrete index name no other generation has. |
+| generation | One index behind the events alias (`.kibana_pubsub_events` → `.kibana_pubsub_events_001`), identified by its UUID. |
 | checkpoint | The global checkpoint of the generation: every read is bounded by it. |
 | retention fence | Position at or below which events of a generation may be deleted. Raised before any delete. |
 | saved position | The cursor document of a key. Writes are a maximum within a generation. |
@@ -63,8 +63,8 @@ node without the background-tasks role writes only the events it publishes.
 | `CleanIdentity` | `readGeneration` at the start of `runCleanup` |
 | `CleanCheckpoint`, `CleanSearch` | `expiredPage`, on the generation's concrete index |
 | `CleanRaise` | `raiseFence` |
-| `CleanRecheck` | None: requests are bound to the concrete index, so a replaced log answers index-not-found |
-| `CleanDelete` | The conditional bulk delete on the concrete index (the spec's `bound` mode) |
+| `CleanRecheck` | `readGeneration` immediately before the bulk delete; a replacement between this re-check and the delete is the accepted §13 disaster case (`Alias` / `ReusedName` in the spec) |
+| `CleanDelete` | The conditional bulk delete on the fixed concrete index (`.kibana_pubsub_events_001`) |
 | `Replace`, `FailLoud` | `validate` stops a key whose cursor is of another generation; `StorageLost` stops every key |
 
 | `Handoff.tla` (variant a) | Code |

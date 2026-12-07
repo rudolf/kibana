@@ -233,8 +233,8 @@ describe('durable pubsub node scope', () => {
     expect(idsOf(log, 'test.c', other)).toEqual([]);
     // Cleanup still runs: the expired event is deleted.
     await waitFor(async () => {
-      await client.indices.refresh({ index: '.kibana-pubsub-events' });
-      const { count } = await client.count({ index: '.kibana-pubsub-events' });
+      await client.indices.refresh({ index: EVENTS_INDEX });
+      const { count } = await client.count({ index: EVENTS_INDEX });
       return count === 1;
     });
   });
