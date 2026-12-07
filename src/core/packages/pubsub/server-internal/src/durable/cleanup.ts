@@ -95,7 +95,8 @@ const expiredPage = async (
  * Deletes go to the fixed concrete index name (`.kibana_pubsub_events_001`). Re-checking the
  * events index UUID immediately before the bulk delete stops if the index was replaced meanwhile.
  * An index replaced in the narrow window between that re-check and the bulk delete applying is
- * the accepted §13 disaster case (see `Alias` / `ReusedName` in `DurableLog.tla`).
+ * the accepted §13 disaster case (see `Alias` / `ReusedName` in `DurableLog.tla`); a third UUID
+ * read after the deletes makes it visible in the logs rather than silent.
  */
 export const runCleanup = async ({
   client,
@@ -146,6 +147,20 @@ export const runCleanup = async ({
     const errors = result.items.flatMap(({ delete: item }) => (item?.error ? [item] : []));
     deleted += result.items.filter((item) => item.delete?.result === 'deleted').length;
     if (errors.some(({ error }) => error?.type === 'index_not_found_exception')) return replaced();
+    // Detection, not prevention: if the index was replaced while the deletes ran, some of them may
+    // have applied to it (only for a document with the same id, _seq_no and primary term). Say so.
+    const after = await readEventsIndex(client).catch((error) => {
+      if (indexMissing(error)) return undefined;
+      throw error;
+    });
+    if (after?.uuid !== uuid) {
+      logger.error(
+        `Pubsub cleanup: the events index "${index}" was replaced while ${page.length} deletes ` +
+          `were applied (${uuid} → ${after?.uuid ?? 'missing'}); events of the new index with ` +
+          'matching versions may have been deleted.'
+      );
+      return stop('log_replaced');
+    }
     // 404 and 409: another cleaner deleted it first.
     const failures = errors.filter(({ status }) => status !== 404 && status !== 409);
     if (failures.length > 0) {

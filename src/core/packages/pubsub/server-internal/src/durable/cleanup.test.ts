@@ -207,6 +207,25 @@ describe('runCleanup', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  it('logs when the events index was replaced while the deletes were applied', async () => {
+    const scripted = setup('ooo');
+    const { store } = scripted;
+    let replaced = false;
+    store.fault = (_, api) => {
+      // The accepted §13 race: replaced after the UUID re-check, as the bulk delete is sent.
+      if (api === 'bulk' && !replaced) {
+        replaced = true;
+        replaceLog(store, 3, OLD);
+      }
+      return undefined;
+    };
+    const result = await run(scripted);
+    expect(result.stopped).toBe('log_replaced');
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('was replaced while 3 deletes were applied')
+    );
+  });
+
   it('fails on a partial search rather than fencing what it saw', async () => {
     const scripted = setup('oo');
     scripted.client.fleet.search.mockResolvedValueOnce({
@@ -233,8 +252,9 @@ describe('runCleanup', () => {
       'never deletes without an earlier fence, whichever call fails %s its effect',
       async (when) => {
         const calls = await callsOfACleanRun();
-        // Initial UUID, then per page: checkpoint, search, fence, UUID re-check, deletes.
-        expect(calls).toBe(11);
+        // Initial UUID, then per page: checkpoint, search, fence, UUID re-check, deletes, and the
+        // UUID read after the deletes.
+        expect(calls).toBe(13);
         for (let failing = 1; failing <= calls; failing++) {
           const scripted = setup(AGES);
           const { store } = scripted;
