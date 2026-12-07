@@ -8,7 +8,7 @@
  */
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
-import { DEFAULT_TIMINGS, joinWait } from '../src/durable/constants';
+import { DEFAULT_KNOBS, REFRESH_BUDGET, timingsFor } from '../src/durable/constants';
 import {
   converge,
   createNode,
@@ -72,11 +72,11 @@ describe('durable pubsub handoff', () => {
     const fleet = ['a', 'b', 'c'].map((name) => make(`${name}1`));
     for (const n of [publisher, ...fleet]) expect(await n.runtime.start()).toBe(true);
 
-    const { heartbeatInterval, refreshBudget } = FAST_TIMINGS;
+    const { heartbeatInterval } = FAST_TIMINGS;
     /** A node has joined and every other node has seen it. */
     const joined = converge;
     /** Every other node has seen a node leave. */
-    const left = () => sleep(2 * heartbeatInterval + refreshBudget);
+    const left = () => sleep(2 * heartbeatInterval + REFRESH_BUDGET);
     await joined();
 
     // Events keep arriving throughout, so every handoff happens on a busy key.
@@ -137,13 +137,13 @@ describe('durable pubsub handoff', () => {
       },
     });
     // Production loop and membership timings; only the startup grace stays short.
-    const timings = { ...DEFAULT_TIMINGS, storageGrace: FAST_TIMINGS.storageGrace };
+    const timings = timingsFor(DEFAULT_KNOBS, { storageGrace: FAST_TIMINGS.storageGrace });
     const a = node({ name: 'a', subscriptions: [subscription], timings });
     expect(await a.runtime.start()).toBe(true);
     // The first delivery waits for the join wait.
     await publish(a, 'warmup');
     await waitFor(() => idsOf(log, 'test.c').includes('warmup'), {
-      timeout: joinWait(timings) + 30_000,
+      timeout: timings.joinWait + 30_000,
       message: 'the node to join',
     });
 

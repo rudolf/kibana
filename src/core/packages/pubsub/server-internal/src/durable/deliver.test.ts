@@ -8,7 +8,21 @@
  */
 
 import { loggerMock } from '@kbn/logging-mocks';
-import { deliver, type DeliverDeps, type DeliveryHandler, type KeySpec } from './deliver';
+import {
+  COMMIT_MARGIN,
+  DEFAULT_KNOBS,
+  HANDOFF_SLACK,
+  REFRESH_BUDGET,
+  timingsFor,
+  type TimingKnobs,
+} from './constants';
+import {
+  deliver,
+  deliverLimits,
+  type DeliverDeps,
+  type DeliveryHandler,
+  type KeySpec,
+} from './deliver';
 import type { Work } from './loop_model';
 import { event } from './loop_test_helpers';
 import { scheduler, type Scheduler } from './scheduler_test_helpers';
@@ -252,5 +266,79 @@ describe('deliver', () => {
       },
     ]);
     expect(hung).toEqual(['a']);
+  });
+});
+
+/**
+ * The join wait is long enough only while DELIVER is as short as it assumes. These run the
+ * real DELIVER with the limits the runtime gives it and handlers that make it as long as it
+ * can get; they fail if a change lets the step outlast what the join wait covers.
+ */
+describe('the longest DELIVER', () => {
+  const never = () => new Promise<void>(() => {});
+  const lostWork: Work = {
+    kind: 'lost',
+    id: 'b',
+    generation: 'u1',
+    lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 9 },
+  };
+
+  describe.each<[string, TimingKnobs]>([
+    ['the default timings', DEFAULT_KNOBS],
+    ['a 30s handler timeout', { heartbeatInterval: 10_000, handlerTimeout: 30_000 }],
+    ['the timings of the integration tests', { heartbeatInterval: 1_500, handlerTimeout: 1_000 }],
+  ])('with %s', (_, knobs) => {
+    const timings = timingsFor(knobs);
+    const limits = deliverLimits(timings);
+    // Events 5, 6, ... of a busy key: each handled within the handler timeout, the last one
+    // done just before the deadline, so that one more invocation still starts.
+    const last = limits.deadline - 1;
+    const count = Math.ceil(last / (limits.handlerTimeout - 1));
+    const busy = Array.from({ length: count }, (__, i) => 5 + i);
+    const hangs = 5 + count;
+    const each = Math.floor(last / count);
+    const busyFor = (id: string) => (id === `e${hangs - 1}` ? last - each * (count - 1) : each);
+    const untilDeadline =
+      (time: Scheduler): DeliveryHandler =>
+      ({ id }) =>
+        time.sleep(busyFor(id));
+
+    it.each<[string, number, (time: Scheduler) => KeySpec[], Work[]]>([
+      [
+        'a handler that hangs, started just before the deadline',
+        5,
+        (time) => [
+          spec('a', (e, context) =>
+            e.id === `e${hangs}` ? never() : untilDeadline(time)(e, context)
+          ),
+          spec('b', never),
+        ],
+        [events('a', [...busy, hangs, hangs + 1]), events('b', [5, 6])],
+      ],
+      [
+        'one worker: a hanging key queued behind one that drains until the deadline',
+        1,
+        (time) => [spec('a', untilDeadline(time)), spec('b', never), spec('c', never)],
+        [events('a', busy), events('b', [5]), events('c', [5])],
+      ],
+      [
+        'a history-lost hook that hangs, started just before the deadline',
+        1,
+        (time) => [spec('a', untilDeadline(time)), spec('b', jest.fn(), { onHistoryLost: never })],
+        [events('a', busy), lostWork],
+      ],
+    ])('%s', async (__, maxConcurrentHandlers, specs, work) => {
+      const { time, deps } = setup([], { ...limits, maxConcurrentHandlers });
+      const all = new Map(specs(time).map((s) => [s.key, s]));
+      const { duration } = await time.run(deliver({ ...deps, specs: all }, work));
+
+      // The case is as long as DELIVER gets.
+      expect(duration).toBe(limits.deadline - 1 + limits.handlerTimeout);
+      // From the view that ends its admission, an old owner needs this DELIVER and one cursor
+      // write; a joiner waits a view interval, the refresh and the slack on top of that.
+      const { joinWait, heartbeatInterval } = timings;
+      const covered = joinWait - heartbeatInterval - REFRESH_BUDGET - HANDOFF_SLACK;
+      expect(duration + COMMIT_MARGIN).toBeLessThanOrEqual(covered);
+    });
   });
 });

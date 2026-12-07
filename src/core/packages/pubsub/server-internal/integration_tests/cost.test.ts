@@ -75,7 +75,7 @@ describe('durable pubsub request cost', () => {
       name: 'n',
       client,
       subscriptions,
-      timings: { lazyPersistInterval: 600_000, cleanupInterval: 600_000 },
+      tuning: { lazyPersistInterval: 600_000, cleanupInterval: 600_000 },
     });
     const publisher = createNode({
       name: 'p',
@@ -122,13 +122,13 @@ describe('durable pubsub request cost', () => {
   it('measures node-scope cost with 20 nodes x 5 node-scope consumers', async () => {
     const log: Delivery[] = [];
     // Production lazy-persist interval: node-scope positions are written only on it or on shutdown.
-    const timings = { lazyPersistInterval: 60_000, cleanupInterval: 600_000 };
+    const tuning = { lazyPersistInterval: 60_000, cleanupInterval: 600_000 };
     const fleet = Array.from({ length: 20 }, (_, n) =>
       createNode({
         name: `node${n}`,
         client,
         backgroundTasks: n < 2,
-        timings,
+        tuning,
         subscriptions: Array.from({ length: 5 }, (__, c) =>
           recordingSubscription(`node${n}`, `cost.n${c}`, log, { scope: 'node', topic: TOPICS[0] })
         ),

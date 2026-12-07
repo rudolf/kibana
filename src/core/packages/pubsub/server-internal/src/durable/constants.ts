@@ -11,65 +11,118 @@
 export const EVENTS_INDEX = '.kibana-pubsub-events';
 export const STATE_INDEX = '.kibana-pubsub-state';
 
-/** Timings (ms). Only `retention` and `maxConcurrentHandlers` are configurable. */
-/** Refresh interval of both indices: a search sees a write within it. */
-export const REFRESH_INTERVAL = 1_000;
-
-export interface DurableTimings {
+/**
+ * Timings (ms). None of them is needed for safety: whatever their values, no event is skipped
+ * and no saved position moves back, because a position is justified by what was read and every
+ * write is a maximum. Timings decide only how often an event is handled twice and how soon it
+ * is handled.
+ *
+ * There are two knobs. Everything else is derived from them or fixed here, so the relations
+ * between timings cannot be broken by choosing a value.
+ */
+export interface TimingKnobs {
+  /** H: a node reads the view and heartbeats this often. Liveness and the join wait follow. */
   readonly heartbeatInterval: number;
-  /** Search sees a heartbeat within this of its write (the state index refresh interval). */
-  readonly refreshBudget: number;
-  /** A cursor write is applied within this of its submission when Elasticsearch is healthy. */
-  readonly commitMargin: number;
   /**
-   * Extra join wait that absorbs delays outside the other budgets (view and heartbeat request
-   * latency, event-loop lag, a slow refresh or cursor write) before a handoff can replay events.
+   * The handler contract: handlers are cheap side effects, and one that takes longer is
+   * abandoned (its key is HUNG until the invocation settles).
    */
-  readonly handoffSlack: number;
-  /** A node starts no handler unless a heartbeat was acknowledged this recently. */
-  readonly selfLivenessTimeout: number;
-  /** A peer whose heartbeat `_seq_no` has not changed for this long is dead. */
-  readonly peerLivenessTimeout: number;
-  /** A peer doc first seen with an older `last_seen` is ignored (wall clock). */
-  readonly staleDocAge: number;
-  readonly longPollTimeout: number;
-  readonly minCycleInterval: number;
-  /** Handlers are cheap side effects; a slower one is abandoned (its key HUNG until it settles). */
   readonly handlerTimeout: number;
-  /** Unsettled past `handlerTimeout + hungGrace`: the key is no longer advertised. */
+}
+
+export const DEFAULT_KNOBS: TimingKnobs = { heartbeatInterval: 10_000, handlerTimeout: 5_000 };
+
+/*
+ * Handoff: fixed budgets. With the two knobs they make up the join wait.
+ */
+
+/** Refresh interval both indices are created with: a search sees a write within it. */
+export const REFRESH_INTERVAL = 1_000;
+/** A peer's view shows a heartbeat within one refresh of its write. */
+export const REFRESH_BUDGET = REFRESH_INTERVAL;
+/**
+ * DELIVER starts no invocation later than this into the step, so a step lasts at most
+ * `DRAIN_BUDGET + handlerTimeout`. Fixed, not a fraction of `handlerTimeout`: it trades
+ * events per cycle against how long positions stay unsaved, which has nothing to do with how
+ * long one handler may run, and a longer timeout should not lengthen the step twice.
+ */
+export const DRAIN_BUDGET = 1_500;
+/** A cursor write is applied within this of its submission when Elasticsearch is healthy. */
+export const COMMIT_MARGIN = 500;
+/**
+ * Covers what the budgets above leave out (request latency of the view read, the heartbeat
+ * and the search, event-loop lag, a slow refresh or cursor write) before a handoff replays.
+ */
+export const HANDOFF_SLACK = 2_500;
+
+/** What follows from the knobs. */
+export interface DerivedTimings {
+  /**
+   * 2H: a node starts no handler unless a heartbeat was acknowledged this recently. One missed
+   * heartbeat is tolerated; after two the node stops itself.
+   */
+  readonly selfLivenessTimeout: number;
+  /**
+   * 3H: a peer whose heartbeat `_seq_no` has not changed for this long is dead. One interval
+   * more than `selfLivenessTimeout`, so a cut-off node has stopped itself, and finished what it
+   * had started, before a peer takes its keys.
+   */
+  readonly peerLivenessTimeout: number;
+  /**
+   * How long a node waits after joining before it runs cluster-scope keys (handoff variant a;
+   * `Handoff.tla`: JoinWait): one view interval and the refresh for every peer to see it, then
+   * the longest DELIVER and its cursor write for a peer to finish what it had started, plus
+   * slack. A sum of the terms it must cover, so that none can outgrow it.
+   */
+  readonly joinWait: number;
+}
+
+/**
+ * Pure tuning: fixed in production, with no relation to the knobs or to each other that could
+ * be broken. Tests scale them down.
+ */
+export interface Tuning {
+  /** A peer doc first seen with an older `last_seen` is a crash leftover (wall clock, coarse). */
+  readonly staleDocAge: number;
+  /** The checkpoint long-poll; below the request timeout it is sent with (see `readCheckpoint`). */
+  readonly longPollTimeout: number;
+  /** Cycles are at least this far apart: about a refresh, so a cycle finds new events. */
+  readonly minCycleInterval: number;
+  /** A key unsettled for `handlerTimeout + hungGrace` is no longer advertised: it moves on. */
   readonly hungGrace: number;
-  /** DELIVER deadline: no handler invocation starts later than this into a DELIVER step. */
-  readonly drainBudget: number;
+  /** Node-scope and scanned-only positions are stored at most this often: bounds the writes. */
   readonly lazyPersistInterval: number;
+  /** Backoff of a failing handler: slow enough not to hammer, capped to recover within minutes. */
   readonly retryBase: number;
   readonly retryCap: number;
+  /** Backoff of a failing cycle or poll (Elasticsearch trouble). */
   readonly backpressureBase: number;
   readonly backpressureCap: number;
-  /** `C > G` longer than this (a primary failover can cause it briefly) stops the consumer. */
+  /** A position above the checkpoint for longer (a primary failover is brief) stops the key. */
   readonly failoverGrace: number;
-  /** Node-scope cursors are touched at least this often, so cleanup can tell abandoned ones. */
+  /** Node-scope cursors are touched this often, so cleanup can tell abandoned ones. */
   readonly touchInterval: number;
+  /** A key failing or hung this long without progress is logged, again after each interval. */
   readonly noProgressWarning: number;
+  /** Retention cleanup runs this often, for at most its budget. */
   readonly cleanupInterval: number;
   readonly cleanupBudget: number;
+  /** At shutdown, running handlers get this long to finish before they are abandoned. */
   readonly shutdownGrace: number;
-  /** At startup, how long incomplete storage is polled (a peer may be creating it) before it disables durable. */
+  /** At startup, incomplete storage is polled this long (a peer may be creating it). */
   readonly storageGrace: number;
 }
 
-export const DEFAULT_TIMINGS: DurableTimings = {
-  heartbeatInterval: 10_000,
-  refreshBudget: 1_000,
-  commitMargin: 500,
-  handoffSlack: 2_500,
-  selfLivenessTimeout: 20_000,
-  peerLivenessTimeout: 30_000,
+/** Kibana's default `elasticsearch.requestTimeout`. */
+const ES_REQUEST_TIMEOUT = 30_000;
+/** A long-poll request is given this much longer than the poll itself to answer. */
+export const LONG_POLL_MARGIN = 10_000;
+
+export const TUNING: Tuning = {
   staleDocAge: 5 * 60_000,
-  longPollTimeout: 20_000,
-  minCycleInterval: 1_000,
-  handlerTimeout: 5_000,
+  longPollTimeout: ES_REQUEST_TIMEOUT - LONG_POLL_MARGIN,
+  minCycleInterval: REFRESH_INTERVAL,
   hungGrace: 60_000,
-  drainBudget: 1_500,
   lazyPersistInterval: 60_000,
   retryBase: 5_000,
   retryCap: 5 * 60_000,
@@ -84,26 +137,54 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   storageGrace: 30_000,
 };
 
+/** Everything the runtime reads. Built by `timingsFor` only. */
+export type DurableTimings = TimingKnobs & DerivedTimings & Tuning;
+
 /**
- * How long a node waits after joining before it runs cluster-scope keys (handoff variant a):
- * one view interval and the refresh for every peer to see it, then a full DELIVER and its
- * cursor write for a peer to finish what it had started, plus slack for delays outside those
- * budgets. Derived, so that changing a timing cannot silently shorten the handoff.
- * `Handoff.tla`: JoinWait.
+ * The timings for the two knobs. The derived ones cannot be set; `tuning` is for tests, which
+ * shorten waits that have no bearing on the relations.
  */
-export const joinWait = ({
-  heartbeatInterval,
-  refreshBudget,
-  drainBudget,
-  handlerTimeout,
-  commitMargin,
-  handoffSlack,
-}: DurableTimings): number =>
-  heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin + handoffSlack;
+export const timingsFor = (
+  knobs: TimingKnobs = DEFAULT_KNOBS,
+  tuning: Partial<Tuning> = {}
+): DurableTimings => {
+  const { heartbeatInterval, handlerTimeout } = knobs;
+  const peerLivenessTimeout = 3 * heartbeatInterval;
+  const tuned = { ...TUNING, ...tuning };
+  const { staleDocAge } = tuned;
+  if (heartbeatInterval <= REFRESH_BUDGET) {
+    // A view must show the heartbeats of the round before it.
+    throw new Error(`heartbeatInterval must be above the refresh interval (${REFRESH_BUDGET}ms)`);
+  }
+  if (handlerTimeout <= 0) throw new Error('handlerTimeout must be positive');
+  if (peerLivenessTimeout > staleDocAge) {
+    // Otherwise the doc of a live peer could be taken for a crash leftover.
+    throw new Error(`heartbeatInterval must be at most ${staleDocAge / 3}ms`);
+  }
+  return {
+    ...tuned,
+    heartbeatInterval,
+    handlerTimeout,
+    selfLivenessTimeout: 2 * heartbeatInterval,
+    peerLivenessTimeout,
+    joinWait:
+      heartbeatInterval +
+      REFRESH_BUDGET +
+      DRAIN_BUDGET +
+      handlerTimeout +
+      COMMIT_MARGIN +
+      HANDOFF_SLACK,
+  };
+};
+
+export const DEFAULT_TIMINGS: DurableTimings = timingsFor();
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;
-/** Storing positions for longer than this is logged: it eats into the join wait's margin. */
+/**
+ * Storing positions for longer than this is logged. Within `COMMIT_MARGIN + HANDOFF_SLACK`, so
+ * the warning comes before a slow write can make a handoff replay.
+ */
 export const SLOW_COMMIT_WARNING = 2_000;
 
 export const PAGE_SIZE = 100;

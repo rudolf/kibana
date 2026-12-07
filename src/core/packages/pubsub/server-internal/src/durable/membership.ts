@@ -10,7 +10,7 @@
 import { createHash } from 'crypto';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Action, StateActionMachine, Step } from '@kbn/core-base-server-internal';
-import { errorMessage, joinWait, STATE_INDEX, type DurableTimings } from './constants';
+import { errorMessage, STATE_INDEX, type DurableTimings } from './constants';
 import { nodeId } from './state_store';
 import { statusCode } from './indices';
 
@@ -101,7 +101,7 @@ export const owns = (
   if (
     !selfAlive(state, now, timings) ||
     joinAckAt === undefined ||
-    now - joinAckAt < joinWait(timings) ||
+    now - joinAckAt < timings.joinWait ||
     viewReadAt === undefined ||
     !advertised.includes(key)
   ) {

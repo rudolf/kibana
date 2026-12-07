@@ -16,7 +16,13 @@ import type {
   IndicesIndexSettings,
   MappingTypeMapping,
 } from '@elastic/elasticsearch/lib/api/types';
-import { errorMessage, EVENTS_INDEX, REFRESH_INTERVAL, STATE_INDEX } from './constants';
+import {
+  errorMessage,
+  EVENTS_INDEX,
+  LONG_POLL_MARGIN,
+  REFRESH_INTERVAL,
+  STATE_INDEX,
+} from './constants';
 
 const keyword = { type: 'keyword' } as const;
 
@@ -294,7 +300,8 @@ export const readCheckpoint = async (
   const response = poll
     ? await client.fleet.globalCheckpoints(
         { index, wait_for_advance: true, checkpoints: [poll.after], timeout: `${poll.timeout}ms` },
-        { signal: poll.signal, requestTimeout: poll.timeout + 10_000 }
+        // The request outlasts the poll whatever `elasticsearch.requestTimeout` is set to.
+        { signal: poll.signal, requestTimeout: poll.timeout + LONG_POLL_MARGIN }
       )
     : await client.fleet.globalCheckpoints({ index, checkpoints: [] });
   return response.global_checkpoints[0];

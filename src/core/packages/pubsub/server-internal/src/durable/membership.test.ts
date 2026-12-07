@@ -9,7 +9,7 @@
 
 import { run, take, virtualClock } from '@kbn/core-base-server-internal';
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { DEFAULT_TIMINGS, joinWait } from './constants';
+import { DEFAULT_TIMINGS } from './constants';
 import {
   initialMembership,
   membershipActions,
@@ -27,7 +27,7 @@ const timings = DEFAULT_TIMINGS;
 const config = { kibanaUuid: 'me', timings };
 const WALL = Date.parse('2026-01-01T00:00:00Z');
 const HB = timings.heartbeatInterval;
-const J = joinWait(timings);
+const J = timings.joinWait;
 
 /** A round's two results: the view read, then the heartbeat (advertising keys unless 'bare'). */
 type Round = readonly [view: MembershipResult, heartbeat: MembershipResult];

@@ -14,10 +14,13 @@ import type { PubSubEvent, PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import { loggerMock, type MockedLogger } from '@kbn/logging-mocks';
 import {
   EVENTS_INDEX,
-  joinWait,
+  REFRESH_BUDGET,
   STATE_INDEX,
   systemClock,
+  timingsFor,
   type DurableTimings,
+  type TimingKnobs,
+  type Tuning,
 } from '../src/durable/constants';
 import { DurableRuntime, type DurableSubscription } from '../src/durable/durable_runtime';
 
@@ -27,22 +30,18 @@ jest.setTimeout(10 * 60_000);
 export const TOPIC = 'orders';
 
 /**
- * Scaled-down timings. ES refreshes every 1s, so the heartbeat interval stays above it (as 10s is
- * in production); otherwise views cannot converge within one interval.
+ * Scaled-down knobs. ES refreshes every 1s, so the heartbeat interval stays above it (as 10s is
+ * in production); otherwise views cannot converge within one interval. Liveness and the join
+ * wait follow from these as they do in production.
  */
-export const FAST_TIMINGS: DurableTimings = {
-  heartbeatInterval: 1_500,
-  refreshBudget: 1_000,
-  commitMargin: 250,
-  handoffSlack: 250,
-  selfLivenessTimeout: 3_000,
-  peerLivenessTimeout: 4_500,
+export const FAST_KNOBS: TimingKnobs = { heartbeatInterval: 1_500, handlerTimeout: 1_000 };
+
+/** Waits that have no bearing on the relations between timings, shortened. */
+export const FAST_TUNING: Tuning = {
   staleDocAge: 60_000,
   longPollTimeout: 2_000,
   minCycleInterval: 100,
-  handlerTimeout: 1_000,
   hungGrace: 500,
-  drainBudget: 1_000,
   lazyPersistInterval: 2_000,
   retryBase: 100,
   retryCap: 400,
@@ -56,6 +55,8 @@ export const FAST_TIMINGS: DurableTimings = {
   shutdownGrace: 300,
   storageGrace: 2_000,
 };
+
+export const FAST_TIMINGS: DurableTimings = timingsFor(FAST_KNOBS, FAST_TUNING);
 
 export interface TestEs {
   readonly client: ElasticsearchClient;
@@ -157,7 +158,10 @@ export interface NodeOptions {
   readonly subscriptions: readonly DurableSubscription[];
   readonly backgroundTasks?: boolean;
   readonly retention?: number;
-  readonly timings?: Partial<DurableTimings>;
+  /** Tuning on top of `FAST_TUNING`. */
+  readonly tuning?: Partial<Tuning>;
+  /** Instead of the fast timings (and `tuning`). */
+  readonly timings?: DurableTimings;
   readonly maxConcurrentHandlers?: number;
   /** Defaults to `name`; reuse it to simulate a restart in place. */
   readonly kibanaUuid?: string;
@@ -169,7 +173,8 @@ export const createNode = ({
   subscriptions,
   backgroundTasks = true,
   retention = 7 * 24 * 3600_000,
-  timings = {},
+  tuning,
+  timings = tuning ? timingsFor(FAST_KNOBS, { ...FAST_TUNING, ...tuning }) : FAST_TIMINGS,
   maxConcurrentHandlers = 5,
   kibanaUuid = name,
 }: NodeOptions): TestNode => {
@@ -180,7 +185,7 @@ export const createNode = ({
     client: instrument(client, calls, faults),
     logger,
     clock: systemClock,
-    timings: { ...FAST_TIMINGS, ...timings },
+    timings,
     retention,
     maxConcurrentHandlers,
     kibanaVersion: '9.7.0',
@@ -264,7 +269,7 @@ export const sleep = (ms: number): Promise<void> =>
  * them (a view interval and a refresh): ownership is then what rendezvous says.
  */
 export const converge = (timings: DurableTimings = FAST_TIMINGS): Promise<void> =>
-  sleep(joinWait(timings) + timings.heartbeatInterval + timings.refreshBudget);
+  sleep(timings.joinWait + timings.heartbeatInterval + REFRESH_BUDGET);
 
 /** Ids handled by `consumer`, in delivery order. */
 export const idsOf = (log: readonly Delivery[], consumer: string, node?: string): string[] =>

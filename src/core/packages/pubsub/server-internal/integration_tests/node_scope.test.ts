@@ -228,16 +228,16 @@ describe('durable pubsub node scope', () => {
     const [winner, loser] = ['w1', 'w2', 'w3', 'w4'].sort((x, y) =>
       rendezvousScore(key, y).localeCompare(rendezvousScore(key, x))
     );
-    const timings = { lazyPersistInterval: 600_000 };
+    const tuning = { lazyPersistInterval: 600_000 };
     const sub = (label: string) => [recordingSubscription(label, 'test.c', log)];
     const saved = async () => (await cursor(cursorId(key)))?.seq_no;
-    const old = await node({ name: loser, subscriptions: sub(loser), timings });
+    const old = await node({ name: loser, subscriptions: sub(loser), tuning });
     await converge();
     // Events on another topic: the owner's scan position for the key advances, unsaved.
     for (const id of range(5)) await publish(old, id, {}, { topic: 'other' });
     await sleep(2_000);
     expect(await saved()).toBe(-1);
-    const next = await node({ name: winner, subscriptions: sub(winner), timings });
+    const next = await node({ name: winner, subscriptions: sub(winner), tuning });
     await converge(); // the old owner sees the new one and loses the key
 
     // The new owner handles events and saves their position at once.

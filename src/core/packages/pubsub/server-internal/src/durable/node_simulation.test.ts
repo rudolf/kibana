@@ -11,7 +11,7 @@ import { run, type Step } from '@kbn/core-base-server-internal';
 import { loggerMock } from '@kbn/logging-mocks';
 import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
-import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
+import { deliver, deliverLimits, type DeliveryHandler, type KeySpec } from './deliver';
 import { settlements } from './invoke';
 import { submitPositions, withFacts } from './loop_actions';
 import { loopMachine, type LoopActions } from './loop_machine';
@@ -107,8 +107,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             logger,
             specs,
             maxConcurrentHandlers,
-            handlerTimeout: timings.handlerTimeout,
-            deadline: timings.drainBudget,
+            ...deliverLimits(timings),
             now: time.now,
             sleep: time.sleep,
             admitted: (id) => id === N || owned.has(id),

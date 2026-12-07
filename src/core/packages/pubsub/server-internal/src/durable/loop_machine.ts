@@ -174,7 +174,10 @@ const searched = (state: StateOf<'SEARCH'>, result: ResultOf<'searched'>): LoopS
   return go({ phase: 'DELIVER', keys, errors, work, more, failure });
 };
 
-/** DELIVERFold: each key's outcome into its record; then COMMIT, whatever happened. */
+/**
+ * DELIVERFold: each key's outcome into its record; then COMMIT, whatever happened. COMMIT
+ * follows at once: the join wait covers DELIVER and this one write, nothing in between.
+ */
 const delivered = (
   config: LoopConfig,
   state: StateOf<'DELIVER'>,

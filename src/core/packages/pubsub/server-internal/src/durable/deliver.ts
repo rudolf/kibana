@@ -15,6 +15,7 @@ import type {
   PubSubHistoryLostHandler,
   PubSubScope,
 } from '@kbn/core-pubsub-server';
+import { DRAIN_BUDGET, type TimingKnobs } from './constants';
 import type { StoredEvent } from './event_store';
 import { invokeWithTimeout } from './invoke';
 import type { Failure, Outcome, Work } from './loop_model';
@@ -133,10 +134,25 @@ const reportLost = async (
 };
 
 /**
+ * DELIVER's limits for the timings. A step lasts at most `deadline + handlerTimeout`: an
+ * invocation may start just before the deadline and run until its timeout.
+ */
+export const deliverLimits = ({
+  handlerTimeout,
+}: TimingKnobs): Pick<DeliverDeps, 'deadline' | 'handlerTimeout'> => ({
+  deadline: DRAIN_BUDGET,
+  handlerTimeout,
+});
+
+/**
  * DELIVER (§14, option A): up to `maxConcurrentHandlers` keys in parallel, each key's events in
  * order, waiting for all. No invocation starts after the deadline or once stopping. A timed-out
  * invocation frees its worker at once; its key fails as HUNG until the invocation settles.
  * DELIVER writes nothing to Elasticsearch: positions are COMMIT's.
+ *
+ * The join wait (`timingsFor`) covers the longest DELIVER and the cursor write after it: that
+ * is how long a node that lost a key may still be working on it. Anything that lets this step
+ * run longer (a retry, a second wait) must be added to the join wait as well.
  */
 export const deliver = async (
   deps: DeliverDeps,

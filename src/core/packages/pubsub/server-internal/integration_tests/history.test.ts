@@ -205,7 +205,7 @@ describe('durable pubsub history loss', () => {
     async (_, alias) => {
       await node({ name: 'first', subscriptions: [] });
       await client.indices.delete({ index: await concreteIndices(client, alias) });
-      const second = createNode({ name: 'second', client, subscriptions: [], timings: {} });
+      const second = createNode({ name: 'second', client, subscriptions: [] });
       nodes.push(second);
       expect(await second.runtime.start()).toBe(false);
       expect(second.logger.error).toHaveBeenCalledWith(

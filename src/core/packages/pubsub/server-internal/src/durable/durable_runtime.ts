@@ -21,7 +21,7 @@ import {
   type DurableTimings,
 } from './constants';
 import { collectAbandonedCursors, runCleanup } from './cleanup';
-import { deliver, type DeliveryHandler, type KeySpec } from './deliver';
+import { deliver, deliverLimits, type DeliveryHandler, type KeySpec } from './deliver';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
@@ -231,8 +231,7 @@ export class DurableRuntime {
       logger,
       specs: this.specs,
       maxConcurrentHandlers,
-      handlerTimeout: timings.handlerTimeout,
-      deadline: timings.drainBudget,
+      ...deliverLimits(timings),
       now,
       sleep,
       admitted: (id: string) => this.specs.get(id)?.scope === 'node' || this.owns(id),
