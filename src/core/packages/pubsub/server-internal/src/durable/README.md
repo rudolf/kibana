@@ -77,7 +77,10 @@ Cleanup, the node-scope touch and the checkpoint long-poll are plain repeated fu
 ## Handoff (variant a)
 
 A joining node waits `joinWait = heartbeatInterval + refreshBudget + drainBudget +
-handlerTimeout + commitMargin` (18s with the defaults) before it is admitted. In that time the
+handlerTimeout + commitMargin + handoffSlack` (20.5s with the defaults) before it is admitted.
+`handoffSlack` (2.5s) absorbs delays outside the other budgets, such as request latency,
+event-loop lag or a slow refresh or cursor write; a delay beyond it can replay events only when
+it coincides with the worst phase of a join. In that time the
 old owner sees the joiner in a view, starts nothing new for the keys it lost, finishes what it
 had started and stores its positions. Nothing is discarded when admission ends: a position that
 was earned is always stored, because the write is a maximum.

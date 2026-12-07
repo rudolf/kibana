@@ -19,8 +19,9 @@ Pub/sub service implementation.
   that takes over a minute). So a slow handler delays other consumers on its node by at most 5s
   per round; a failing or hung one blocks only its own consumer. A DELIVER longer than 2s is
   logged with its slowest consumer. Cluster-scope positions are stored right after delivery.
-- Handoff: a cluster-scope consumer moves when a node joins or leaves. A joining node waits 18s
-  (one heartbeat interval, a refresh, a full DELIVER and its position write) before it handles
+- Handoff: a cluster-scope consumer moves when a node joins or leaves. A joining node waits 20.5s
+  (one heartbeat interval, a refresh, a full DELIVER, its position write and 2.5s of slack for
+  other delays) before it handles
   anything, so the previous owner has finished and stored its position; a node always stores
   what it handled, also after losing the consumer. A rolling restart therefore handles no event
   twice. Duplicates remain possible when a node stalls or Elasticsearch is slow: handlers must be

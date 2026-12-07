@@ -212,9 +212,11 @@ describe('membershipModel', () => {
 
   it('applies a view before the heartbeat is sent: ownership follows it at once', () => {
     const k = keyWonBy('peer', 'me');
+    // Rounds every interval keep the node alive past its join wait.
     const owner = apply([
       [0, round()],
-      [J, round()],
+      [HB, round()],
+      [2 * HB, round()],
     ]);
     expect(owns(owner, k, [k], J + HB, config)).toBe(true);
     // The next round's view shows a peer that outranks this node; no heartbeat result yet.

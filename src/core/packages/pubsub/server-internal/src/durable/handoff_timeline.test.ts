@@ -94,15 +94,21 @@ const phases = (timings: DurableTimings) =>
   Array.from({ length: timings.heartbeatInterval / STEP }, (_, i) => (i + 1) * STEP);
 
 describe('join wait', () => {
-  it('is one view interval, the refresh, a full DELIVER and its cursor write', () => {
-    const { heartbeatInterval, refreshBudget, drainBudget, handlerTimeout, commitMargin } =
-      DEFAULT_TIMINGS;
+  it('is one view interval, the refresh, a full DELIVER, its cursor write and slack', () => {
+    const {
+      heartbeatInterval,
+      refreshBudget,
+      drainBudget,
+      handlerTimeout,
+      commitMargin,
+      handoffSlack,
+    } = DEFAULT_TIMINGS;
     expect(joinWait(DEFAULT_TIMINGS)).toBe(
-      heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin
+      heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin + handoffSlack
     );
-    expect(joinWait(DEFAULT_TIMINGS)).toBe(18_000);
+    expect(joinWait(DEFAULT_TIMINGS)).toBe(20_500);
     // Raising any of the timings it covers lengthens it: none can outgrow the handoff.
-    expect(joinWait({ ...DEFAULT_TIMINGS, handlerTimeout: 30_000 })).toBe(43_000);
+    expect(joinWait({ ...DEFAULT_TIMINGS, handlerTimeout: 30_000 })).toBe(45_500);
   });
 
   it('rests on budgets the configuration keeps', () => {
@@ -145,6 +151,7 @@ describe('handoff timeline on a join', () => {
       drainBudget: 0,
       handlerTimeout: 0,
       commitMargin: 0,
+      handoffSlack: 0,
     };
     expect(joinWait(impatient)).toBe(DEFAULT_TIMINGS.heartbeatInterval);
     const overlapping = phases(DEFAULT_TIMINGS).filter((phase) => {
@@ -154,10 +161,26 @@ describe('handoff timeline on a join', () => {
     expect(overlapping.length).toBeGreaterThan(0);
   });
 
-  it('has no slack to give away: a wait two steps shorter overlaps at the worst phase offset', () => {
-    const shorter = { ...DEFAULT_TIMINGS, commitMargin: DEFAULT_TIMINGS.commitMargin - 2 * STEP };
+  it('absorbs up to the slack of extra delay at every phase offset', () => {
+    // The old owner's cursor write takes the whole slack longer than its budget.
+    const slow = {
+      ...DEFAULT_TIMINGS,
+      commitMargin: DEFAULT_TIMINGS.commitMargin + DEFAULT_TIMINGS.handoffSlack,
+    };
     const overlapping = phases(DEFAULT_TIMINGS).filter((phase) => {
-      const { oldDoneBy, joinerAdmittedAt } = handoff(DEFAULT_TIMINGS, shorter, phase);
+      const { oldDoneBy, joinerAdmittedAt } = handoff(slow, DEFAULT_TIMINGS, phase);
+      return oldDoneBy > joinerAdmittedAt;
+    });
+    expect(overlapping).toEqual([]);
+  });
+
+  it('overlaps only at the worst phase offset once a delay exceeds the slack', () => {
+    const slower = {
+      ...DEFAULT_TIMINGS,
+      commitMargin: DEFAULT_TIMINGS.commitMargin + DEFAULT_TIMINGS.handoffSlack + 2 * STEP,
+    };
+    const overlapping = phases(DEFAULT_TIMINGS).filter((phase) => {
+      const { oldDoneBy, joinerAdmittedAt } = handoff(slower, DEFAULT_TIMINGS, phase);
       return oldDoneBy > joinerAdmittedAt;
     });
     // The old owner's round just before the joiner's first heartbeat becomes searchable.

@@ -21,6 +21,11 @@ export interface DurableTimings {
   readonly refreshBudget: number;
   /** A cursor write is applied within this of its submission when Elasticsearch is healthy. */
   readonly commitMargin: number;
+  /**
+   * Extra join wait that absorbs delays outside the other budgets (view and heartbeat request
+   * latency, event-loop lag, a slow refresh or cursor write) before a handoff can replay events.
+   */
+  readonly handoffSlack: number;
   /** A node starts no handler unless a heartbeat was acknowledged this recently. */
   readonly selfLivenessTimeout: number;
   /** A peer whose heartbeat `_seq_no` has not changed for this long is dead. */
@@ -56,6 +61,7 @@ export const DEFAULT_TIMINGS: DurableTimings = {
   heartbeatInterval: 10_000,
   refreshBudget: 1_000,
   commitMargin: 500,
+  handoffSlack: 2_500,
   selfLivenessTimeout: 20_000,
   peerLivenessTimeout: 30_000,
   staleDocAge: 5 * 60_000,
@@ -81,8 +87,9 @@ export const DEFAULT_TIMINGS: DurableTimings = {
 /**
  * How long a node waits after joining before it runs cluster-scope keys (handoff variant a):
  * one view interval and the refresh for every peer to see it, then a full DELIVER and its
- * cursor write for a peer to finish what it had started. Derived, so that changing a timing
- * cannot silently shorten the handoff. `Handoff.tla`: JoinWait.
+ * cursor write for a peer to finish what it had started, plus slack for delays outside those
+ * budgets. Derived, so that changing a timing cannot silently shorten the handoff.
+ * `Handoff.tla`: JoinWait.
  */
 export const joinWait = ({
   heartbeatInterval,
@@ -90,8 +97,9 @@ export const joinWait = ({
   drainBudget,
   handlerTimeout,
   commitMargin,
+  handoffSlack,
 }: DurableTimings): number =>
-  heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin;
+  heartbeatInterval + refreshBudget + drainBudget + handlerTimeout + commitMargin + handoffSlack;
 
 /** A DELIVER step longer than this is logged with its slowest key. */
 export const SLOW_DELIVER_WARNING = 2_000;
