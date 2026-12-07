@@ -69,8 +69,9 @@ export interface DerivedTimings {
   readonly selfLivenessTimeout: number;
   /**
    * 3H: a peer whose heartbeat `_seq_no` has not changed for this long is dead. One interval
-   * more than `selfLivenessTimeout`, so a cut-off node has stopped itself, and finished what it
-   * had started, before a peer takes its keys.
+   * more than `selfLivenessTimeout`, so a cut-off node has stopped starting handlers before a
+   * peer takes its keys. It has also finished, if a DELIVER and its cursor write fit in one
+   * interval (they do with the defaults); otherwise its last events may be handled twice.
    */
   readonly peerLivenessTimeout: number;
   /**
