@@ -82,65 +82,47 @@ export interface DerivedTimings {
   readonly joinWait: number;
 }
 
-/**
- * Pure tuning: fixed in production, with no relation to the knobs or to each other that could
- * be broken. Tests scale them down.
- */
-export interface Tuning {
-  /** A peer doc first seen with an older `last_seen` is a crash leftover (wall clock, coarse). */
-  readonly staleDocAge: number;
-  /** The checkpoint long-poll; below the request timeout it is sent with (see `readCheckpoint`). */
-  readonly longPollTimeout: number;
-  /** Cycles are at least this far apart: about a refresh, so a cycle finds new events. */
-  readonly minCycleInterval: number;
-  /** A key unsettled for `handlerTimeout + hungGrace` is no longer advertised: it moves on. */
-  readonly hungGrace: number;
-  /** Node-scope and scanned-only positions are stored at most this often: bounds the writes. */
-  readonly lazyPersistInterval: number;
-  /** Backoff of a failing handler: slow enough not to hammer, capped to recover within minutes. */
-  readonly retryBase: number;
-  readonly retryCap: number;
-  /** Backoff of a failing cycle or poll (Elasticsearch trouble). */
-  readonly backpressureBase: number;
-  readonly backpressureCap: number;
-  /** A position above the checkpoint for longer (a primary failover is brief) stops the key. */
-  readonly failoverGrace: number;
-  /** Node-scope cursors are touched this often, so cleanup can tell abandoned ones. */
-  readonly touchInterval: number;
-  /** A key failing or hung this long without progress is logged, again after each interval. */
-  readonly noProgressWarning: number;
-  /** Retention cleanup runs this often, for at most its budget. */
-  readonly cleanupInterval: number;
-  readonly cleanupBudget: number;
-  /** At shutdown, running handlers get this long to finish before they are abandoned. */
-  readonly shutdownGrace: number;
-  /** At startup, incomplete storage is polled this long (a peer may be creating it). */
-  readonly storageGrace: number;
-}
-
 /** Kibana's default `elasticsearch.requestTimeout`. */
 const ES_REQUEST_TIMEOUT = 30_000;
 /** A long-poll request is given this much longer than the poll itself to answer. */
 export const LONG_POLL_MARGIN = 10_000;
 
-export const TUNING: Tuning = {
+/**
+ * Pure tuning: fixed in production, with no relation to the knobs or to each other that a value
+ * could break. Tests scale them down.
+ */
+export const TUNING = Object.freeze({
+  /** A peer doc first seen with an older `last_seen` is a crash leftover (wall clock, coarse). */
   staleDocAge: 5 * 60_000,
+  /** The checkpoint long-poll: below the request timeout it is sent with (`readCheckpoint`). */
   longPollTimeout: ES_REQUEST_TIMEOUT - LONG_POLL_MARGIN,
+  /** Cycles are at least this far apart: a refresh, so that a cycle finds new events. */
   minCycleInterval: REFRESH_INTERVAL,
+  /** A key unsettled for `handlerTimeout + hungGrace` is no longer advertised: it moves on. */
   hungGrace: 60_000,
+  /** Node-scope and scanned-only positions are stored at most this often: bounds the writes. */
   lazyPersistInterval: 60_000,
+  /** Backoff of a failing handler: slow enough not to hammer, capped to recover in minutes. */
   retryBase: 5_000,
   retryCap: 5 * 60_000,
+  /** Backoff of a failing cycle or poll (Elasticsearch trouble). */
   backpressureBase: 1_000,
   backpressureCap: 60_000,
+  /** A position above the checkpoint for longer (a primary failover is brief) stops the key. */
   failoverGrace: 60_000,
+  /** Node-scope cursors are touched this often, so cleanup can tell abandoned ones. */
   touchInterval: 3600_000,
+  /** A key failing or hung this long without progress is logged, again after each interval. */
   noProgressWarning: 30 * 60_000,
+  /** Retention cleanup runs this often, for at most its budget. */
   cleanupInterval: 60_000,
   cleanupBudget: 20_000,
+  /** At shutdown, running handlers get this long to finish before they are abandoned. */
   shutdownGrace: 3_000,
+  /** At startup, incomplete storage is polled this long (a peer may be creating it). */
   storageGrace: 30_000,
-};
+});
+export type Tuning = Readonly<Record<keyof typeof TUNING, number>>;
 
 /** Everything the runtime reads. Built by `timingsFor` only. */
 export type DurableTimings = TimingKnobs & DerivedTimings & Tuning;
@@ -155,7 +137,7 @@ export const timingsFor = (
 ): DurableTimings => {
   const { heartbeatInterval, handlerTimeout } = knobs;
   const peerLivenessTimeout = 3 * heartbeatInterval;
-  const tuned = { ...TUNING, ...tuning };
+  const tuned: Tuning = { ...TUNING, ...tuning };
   const { staleDocAge } = tuned;
   if (heartbeatInterval <= REFRESH_BUDGET) {
     // A view must show the heartbeats of the round before it.
