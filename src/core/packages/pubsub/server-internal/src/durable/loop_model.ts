@@ -16,11 +16,11 @@ import type { CursorDoc } from './state_store';
  * Data of the node's consumption machine (§14): one plain record per key, each phase's payload,
  * and the actions' results. Pure rules live in `loop_rules.ts`, the model in `loop_machine.ts`.
  *
- * Vocabulary, shared with `DurableLog.tla` and `Handoff.tla`: the `generation` is the events
- * index UUID; the `checkpoint` bounds every read; the `retentionFence` is the position at or
- * below which events may be deleted; the saved position is the cursor document; the scan
- * position is how far this node has handled or scanned, in memory; a commit candidate is a scan
- * position to write; being `admitted` is a local predicate that gates new work, not a lock.
+ * Vocabulary, shared with `DurableLog.tla` and `Handoff.tla`: `indexUuid` is the events index
+ * UUID; the `checkpoint` bounds every read; the `retentionFence` is the position at or below
+ * which events may be deleted; the saved position is the cursor document; the scan position is
+ * how far this node has handled or scanned, in memory; a commit candidate is a scan position to
+ * write; being `admitted` is a local predicate that gates new work, not a lock.
  *
  * Node scope has no saved position. Its scan position starts at the checkpoint the node started
  * with and is all there is: it is validated like a cursor, never written, and gone with the
@@ -37,8 +37,8 @@ export type KeyStatus =
   | { readonly type: 'STOPPED'; readonly reason: string };
 
 export interface KeyRecord {
-  /** Handled or scanned through, in memory, in this generation. */
-  readonly scan?: { readonly generation: string; readonly position: number };
+  /** Handled or scanned through, in memory, in this events index. */
+  readonly scan?: { readonly indexUuid: string; readonly position: number };
   /**
    * Cluster scope: the saved position as this node last read or wrote it, and when it last
    * wrote it.
@@ -81,7 +81,7 @@ export type Work =
   | {
       readonly kind: 'events';
       readonly id: string;
-      readonly generation: string;
+      readonly indexUuid: string;
       readonly events: readonly [StoredEvent, ...StoredEvent[]];
       /** Attempt of the head event (1 on its first try). */
       readonly attempt: number;
@@ -91,7 +91,7 @@ export type Work =
   | {
       readonly kind: 'lost';
       readonly id: string;
-      readonly generation: string;
+      readonly indexUuid: string;
       readonly lost: PubSubHistoryLost;
     };
 
@@ -101,10 +101,10 @@ export interface Group {
   readonly keys: ReadonlyArray<{ readonly id: string; readonly topic: string }>;
 }
 
-/** READ's samples: the checkpoint first, then the generation, then cursors and fence. */
+/** READ's samples: the checkpoint first, then the events index UUID, then cursors and fence. */
 export interface Reads {
   readonly checkpoint: number;
-  readonly generation: string;
+  readonly indexUuid: string;
   readonly cursors: ReadonlyMap<string, CursorDoc>;
   readonly retentionFence: number;
 }
@@ -143,13 +143,13 @@ export type Outcome =
 /** A cluster-scope scan position to write to its cursor. */
 export interface CommitCandidate {
   readonly id: string;
-  readonly generation: string;
+  readonly indexUuid: string;
   readonly position: number;
 }
 
 /**
  * One cursor write, acknowledged: `updated` raised the saved position; `noop` found it at or
- * above the candidate already (or in another generation); `failed` wrote nothing.
+ * above the candidate already (or in another events index); `failed` wrote nothing.
  */
 export interface CursorWrite {
   readonly id: string;
@@ -218,8 +218,8 @@ export type LoopOutput =
   | {
       readonly type: 'searched';
       readonly items: readonly SearchItem[];
-      /** Bracket: generation (absent if the events index is gone) and fence after the search. */
-      readonly generationAfter: string | undefined;
+      /** Bracket: events index UUID (absent if the events index is gone) and fence after the search. */
+      readonly indexUuidAfter: string | undefined;
       readonly retentionFence: number;
     }
   | {

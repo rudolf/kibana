@@ -164,7 +164,7 @@ describe('validate', () => {
         work: {
           kind: 'lost',
           id: C,
-          generation: 'u1',
+          indexUuid: 'u1',
           lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 8 },
         },
       },
@@ -243,8 +243,8 @@ describe('planPages', () => {
     },
   ];
   const ok = (events = [event(5), event(7)]): SearchItem => ({ ok: true, events });
-  const plan = (items: SearchItem[], generationAfter: string | undefined, fence = -1) =>
-    planPages(groups, reads(), items, generationAfter, fence, () => 2);
+  const plan = (items: SearchItem[], indexUuidAfter: string | undefined, fence = -1) =>
+    planPages(groups, reads(), items, indexUuidAfter, fence, () => 2);
 
   it('turns a short page into work up to the checkpoint; a key without events just scans', () => {
     expect(plan([ok()], 'u1')).toEqual({
@@ -252,7 +252,7 @@ describe('planPages', () => {
         {
           kind: 'events',
           id: C,
-          generation: 'u1',
+          indexUuid: 'u1',
           events: [event(5), event(7)],
           scannedTo: 10,
           attempt: 2,
@@ -272,7 +272,7 @@ describe('planPages', () => {
   });
 
   it.each<[string, SearchItem[], string | undefined, number, object]>([
-    ['the generation changed', [ok()], 'u2', -1, { work: [], more: true }],
+    ['the events index UUID changed', [ok()], 'u2', -1, { work: [], more: true }],
     ['the events index is gone', [ok()], undefined, -1, { work: [], more: true }],
     ['a deletion passed the start', [ok()], 'u1', 5, { work: [], more: true }],
     [
@@ -289,8 +289,8 @@ describe('planPages', () => {
       -1,
       { work: [], more: false, failure: 'event search failed: missing response' },
     ],
-  ])('discards the page when %s', (_, items, generationAfter, fence, expected) => {
-    expect(plan(items, generationAfter, fence)).toMatchObject({ ...expected, scanned: new Map() });
+  ])('discards the page when %s', (_, items, indexUuidAfter, fence, expected) => {
+    expect(plan(items, indexUuidAfter, fence)).toMatchObject({ ...expected, scanned: new Map() });
   });
 });
 
@@ -435,9 +435,9 @@ describe('planCommit', () => {
     expect(planCommit(keys, config, now, final).map(({ position }) => position)).toEqual(expected);
   });
 
-  it('names the key, its generation and the position to write', () => {
+  it('names the key, its events index UUID and the position to write', () => {
     expect(planCommit(at(C, { scan: scanAt(9) }), config, 0, true)).toEqual([
-      { id: C, generation: 'u1', position: 9 },
+      { id: C, indexUuid: 'u1', position: 9 },
     ]);
   });
 });

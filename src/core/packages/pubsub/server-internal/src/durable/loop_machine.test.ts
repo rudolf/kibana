@@ -54,9 +54,9 @@ const readOf = (r?: ReturnType<typeof reads>, admitted = OWNED, settled = NONE):
 });
 const searchedOf = (
   items: Extract<LoopOutput, { type: 'searched' }>['items'],
-  generationAfter: string | undefined = 'u1',
+  indexUuidAfter: string | undefined = 'u1',
   retentionFence = -1
-): LoopOutput => ({ type: 'searched', items, generationAfter, retentionFence });
+): LoopOutput => ({ type: 'searched', items, indexUuidAfter, retentionFence });
 const committedOf = (...writes: CursorWrite[]): LoopOutput => ({
   type: 'committed',
   writes,
@@ -70,7 +70,7 @@ const updated = (id: string, position: number): CursorWrite => ({
 const work: Work = {
   kind: 'events',
   id: C,
-  generation: 'u1',
+  indexUuid: 'u1',
   events: [event(5), event(7)],
   scannedTo: 10,
   attempt: 1,
@@ -170,7 +170,7 @@ describe('loopModel: (state, result) → next', () => {
           {
             kind: 'lost',
             id: N,
-            generation: 'u1',
+            indexUuid: 'u1',
             lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
           },
         ],
@@ -470,7 +470,7 @@ describe('loopModel: per-key effects', () => {
     const lost: Work = {
       kind: 'lost',
       id: N,
-      generation: 'u1',
+      indexUuid: 'u1',
       lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
     };
     const delivering: LoopState = { ...states.DELIVER, work: [lost] };
@@ -569,7 +569,7 @@ describe('loopModel: per-key effects', () => {
       final,
       committedOf({ id: C, position: 9, outcome: 'failed', error: '429' })
     );
-    const candidate = { id: C, generation: 'u1', position: 9 };
+    const candidate = { id: C, indexUuid: 'u1', position: 9 };
     expect(failedWrite).toMatchObject({
       state: { phase: 'DONE' },
       event: { unsaved: [candidate] },

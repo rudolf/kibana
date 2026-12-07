@@ -56,7 +56,7 @@ describe('ensureStorage', () => {
       aliases: new Set(existing),
       indices: new Set<string>(),
       /** What the events alias resolves to. */
-      generations: [EVENTS_CONCRETE],
+      eventsIndices: [EVENTS_CONCRETE],
       shards: 1,
       /** Indices whose primary is not active. */
       unreadable: new Set<string>(),
@@ -82,7 +82,7 @@ describe('ensureStorage', () => {
     })) as never);
     client.indices.getSettings.mockImplementation((async () =>
       Object.fromEntries(
-        es.generations.map((index, i) => [
+        es.eventsIndices.map((index, i) => [
           index,
           { settings: { 'index.uuid': `u${i + 1}`, 'index.number_of_shards': String(es.shards) } },
         ])
@@ -148,7 +148,7 @@ describe('ensureStorage', () => {
 
   it('reports an events alias that resolves to several indices: there is no single log', async () => {
     const { es, ensure } = setup([EVENTS, STATE]);
-    es.generations.push(`${EVENTS}_002`);
+    es.eventsIndices.push(`${EVENTS}_002`);
     expect(await ensure()).toEqual({
       type: 'unusable',
       reason: `"${EVENTS}" must resolve to exactly one index, not to ${EVENTS_CONCRETE}, ${EVENTS}_002`,

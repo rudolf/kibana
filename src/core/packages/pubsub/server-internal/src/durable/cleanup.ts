@@ -10,7 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import { CLEANUP_PAGE_SIZE, type Clock } from './constants';
-import { indexMissing, readCheckpoint, readGeneration } from './indices';
+import { indexMissing, readCheckpoint, readEventsIndex } from './indices';
 import { raiseFence } from './state_store';
 
 export interface CleanupOptions {
@@ -30,7 +30,7 @@ export type CleanupStop =
   | 'nothing_expired'
   /** The page ended the expired prefix. */
   | 'done'
-  /** The generation this pass was bound to is gone; no event of another one was deleted. */
+  /** The events index this pass started on is gone or was replaced; no event of another was deleted. */
   | 'log_replaced'
   /** Some deletes failed; the next pass retries them instead of searching again now. */
   | 'deletes_failed'
@@ -60,7 +60,7 @@ export const expiredPrefix = <T extends { readonly _source?: { readonly accepted
   return firstYoung === -1 ? [...hits] : hits.slice(0, firstYoung);
 };
 
-/** The expired leading events of the generation at `index`; `empty` if nothing was published. */
+/** The expired leading events of the events index at `index`; `empty` if nothing was published. */
 const expiredPage = async (
   { client, clock, retention }: Pick<CleanupOptions, 'client' | 'clock' | 'retention'>,
   index: string
@@ -107,7 +107,7 @@ export const runCleanup = async ({
   const started = clock.monotonic();
   let deleted = 0;
   const stop = (stopped: CleanupStop): CleanupResult => ({ deleted, stopped });
-  const { uuid, index } = await readGeneration(client);
+  const { uuid, index } = await readEventsIndex(client);
   const replaced = (): CleanupResult => {
     logger.error(
       `Pubsub cleanup stopped: the events index "${index}" (${uuid}) it was cleaning is gone or ` +
@@ -127,7 +127,7 @@ export const runCleanup = async ({
     await raiseFence(client, uuid, page[page.length - 1]._seq_no as number);
     // CleanRecheck: the concrete name is fixed, so confirm the UUID still matches right before
     // deleting. A replacement between this check and the bulk delete is the accepted §13 disaster.
-    const current = await readGeneration(client).catch((error) => {
+    const current = await readEventsIndex(client).catch((error) => {
       if (indexMissing(error)) return undefined;
       throw error;
     });

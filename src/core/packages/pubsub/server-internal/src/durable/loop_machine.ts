@@ -119,10 +119,10 @@ const read = (
       record = stop(record, storageLost);
     } else if (reads && admitRead(info, record, admitted, at)) {
       const cursor = savedPosition(info, record, reads.cursors);
-      if (info.cluster && cursor?.index_uuid === reads.generation) {
+      if (info.cluster && cursor?.index_uuid === reads.indexUuid) {
         const { scan } = record;
         // Another node saved past what this node handled or scanned, for a key it kept.
-        if (kept && scan?.generation === reads.generation && cursor.seq_no > scan.position) {
+        if (kept && scan?.indexUuid === reads.indexUuid && cursor.seq_no > scan.position) {
           replays.push({ id, signal: 'ahead', position: cursor.seq_no });
         }
         const knownSavedPosition = Math.max(record.knownSavedPosition, cursor.seq_no);
@@ -136,7 +136,7 @@ const read = (
         record = { ...record, status: { type: 'AHEAD', since: checked.since } };
       } else {
         // Validation alone clears AHEAD and an expired BACKOFF, whatever SEARCH does next.
-        const scan = { generation: reads.generation, position: checked.position };
+        const scan = { indexUuid: reads.indexUuid, position: checked.position };
         record = { ...record, scan, status: { type: 'READY' } };
         if (checked.type === 'lost') work.push(checked.work);
         else if (checked.position < reads.checkpoint) {
@@ -160,8 +160,8 @@ const read = (
 const searched = (state: StateOf<'SEARCH'>, result: ResultOf<'searched'>): LoopStep => {
   const { groups, reads, errors } = state;
   const attemptOf = (id: string) => (state.keys.get(id)?.attempts ?? 0) + 1;
-  const { items, generationAfter, retentionFence } = result;
-  const pages = planPages(groups, reads, items, generationAfter, retentionFence, attemptOf);
+  const { items, indexUuidAfter, retentionFence } = result;
+  const pages = planPages(groups, reads, items, indexUuidAfter, retentionFence, attemptOf);
   const keys = new Map(state.keys);
   for (const [id, position] of pages.scanned) {
     const record = keys.get(id);

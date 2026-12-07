@@ -85,8 +85,8 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
               { type: 'cursor' as const, index_uuid: 'u1', seq_no: es.cursors.get(id) ?? -1 },
             ])
         );
-        const { checkpoint, uuid: generation } = es;
-        return { ...facts, reads: { checkpoint, generation, cursors, retentionFence: fence() } };
+        const { checkpoint, uuid: indexUuid } = es;
+        return { ...facts, reads: { checkpoint, indexUuid, cursors, retentionFence: fence() } };
       }),
     search: ({ checkpoint }, groups) =>
       guard(async () => {
@@ -100,7 +100,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
             .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
             .slice(0, PAGE_SIZE),
         }));
-        return { type: 'searched', items, generationAfter: es.uuid, retentionFence: fence() };
+        return { type: 'searched', items, indexUuidAfter: es.uuid, retentionFence: fence() };
       }),
     deliver: (work) =>
       guard(async () => ({
@@ -135,7 +135,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
 
   const keys = new Map([
     [C, initialRecord(0)],
-    [N, initialRecord(0, { generation: 'u1', position: 4 })],
+    [N, initialRecord(0, { indexUuid: 'u1', position: 4 })],
   ]);
   const steps: Array<Step<LoopState, LoopEvent | { type: 'initial' }>> = [];
   const done = (async () => {
@@ -210,7 +210,7 @@ describe('node simulation', () => {
     const deliverAt = sim.trace.find((l) => l.startsWith(`${C} e7`))?.split(' at ')[1];
     expect(sim.trace).toContain(`commit ${C}@7 at ${deliverAt}`);
     // The node-scope key moved on in memory only: not lazily, and not at shutdown either.
-    expect(sim.key(N)?.scan).toEqual({ generation: 'u1', position: 7 });
+    expect(sim.key(N)?.scan).toEqual({ indexUuid: 'u1', position: 7 });
     await sim.time.advance(timings.lazyPersistInterval);
     await sim.stop();
     expect([...sim.es.cursors.keys()]).toEqual([C]);
@@ -271,12 +271,12 @@ describe('node simulation', () => {
       expect.stringMatching(/^log .*lost events 5..6 to retention/),
       `${N} e7#1`,
     ]);
-    expect(sim.key(N)?.scan).toEqual({ generation: 'u1', position: 7 });
+    expect(sim.key(N)?.scan).toEqual({ indexUuid: 'u1', position: 7 });
     await sim.stop();
     expect(sim.es.writes.filter(({ type }) => type === 'cursor')).toEqual([]);
   });
 
-  it('stops a node-scope key when the log is replaced: its position is of the old generation', async () => {
+  it('stops a node-scope key when the events index is replaced: its position is of the old index UUID', async () => {
     const sim = await start();
     sim.es.uuid = 'u2';
     sim.publish();

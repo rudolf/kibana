@@ -16,7 +16,7 @@ import {
   STATE_CONCRETE_INDEX,
   STATE_INDEX,
 } from '../src/durable/constants';
-import { readGeneration } from '../src/durable/indices';
+import { readEventsIndex } from '../src/durable/indices';
 import { cursorId, fenceId } from '../src/durable/state_store';
 import {
   createNode,
@@ -85,7 +85,7 @@ describe('durable pubsub history loss', () => {
   };
 
   const fenceOf = async (): Promise<number> => {
-    const { uuid } = await readGeneration(client);
+    const { uuid } = await readEventsIndex(client);
     const doc = await client.get<{ seq_no: number }>(
       { index: STATE_INDEX, id: fenceId(uuid) },
       { ignore: [404] }

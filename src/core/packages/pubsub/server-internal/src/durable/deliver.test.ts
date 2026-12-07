@@ -42,7 +42,7 @@ const spec = (key: string, handler: DeliveryHandler, extra: Partial<KeySpec> = {
 const events = (id: string, seqNos: number[], attempt = 1): Work => ({
   kind: 'events',
   id,
-  generation: 'u1',
+  indexUuid: 'u1',
   events: [event(seqNos[0]), ...seqNos.slice(1).map((n) => event(n))],
   scannedTo: 10,
   attempt,
@@ -190,7 +190,7 @@ describe('deliver', () => {
   const lost: Work = {
     kind: 'lost',
     id: 'a',
-    generation: 'u1',
+    indexUuid: 'u1',
     lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 9 },
   };
 
@@ -279,7 +279,7 @@ describe('the longest DELIVER', () => {
   const lostWork: Work = {
     kind: 'lost',
     id: 'b',
-    generation: 'u1',
+    indexUuid: 'u1',
     lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 9 },
   };
 

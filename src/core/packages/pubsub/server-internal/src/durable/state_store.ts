@@ -112,13 +112,13 @@ export const readFence = async (client: ElasticsearchClient, uuid: string): Prom
   return doc.found && doc._source ? doc._source.seq_no : -1;
 };
 
-/** What one cursor write did; `noop`: the cursor was at or above the position, or in another generation. */
+/** What one cursor write did; `noop`: the cursor was at or above the position, or in another events index. */
 export type AdvanceOutcome =
   | { readonly outcome: 'updated' | 'noop' }
   | { readonly outcome: 'failed'; readonly error: string };
 
 /**
- * Raises cursors (a maximum, within the cursor's generation), one bulk item each. Resolves
+ * Raises cursors (a maximum, within the cursor's events index), one bulk item each. Resolves
  * with each item's outcome, in order: a bulk is not one write.
  */
 export const advanceCursors = async (

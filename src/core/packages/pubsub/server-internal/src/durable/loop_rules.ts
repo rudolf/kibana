@@ -81,7 +81,7 @@ export const savedPosition = (
   cursors: Reads['cursors']
 ): CursorDoc | undefined => {
   if (cluster) return cursors.get(id);
-  return scan && { type: 'cursor', index_uuid: scan.generation, seq_no: scan.position };
+  return scan && { type: 'cursor', index_uuid: scan.indexUuid, seq_no: scan.position };
 };
 
 export type Validation =
@@ -95,23 +95,23 @@ export const validate = (
   id: string,
   { scan, status }: KeyRecord,
   cursor: CursorDoc | undefined,
-  { generation, retentionFence, checkpoint }: Reads,
+  { indexUuid, retentionFence, checkpoint }: Reads,
   now: number,
   timings: DurableTimings
 ): Validation => {
   if (!cursor) return { type: 'stop', reason: 'its position is missing from the state index' };
-  if (cursor.index_uuid !== generation) {
+  if (cursor.index_uuid !== indexUuid) {
     return {
       type: 'stop',
-      reason: `its position belongs to events index ${cursor.index_uuid}, not the current ${generation}`,
+      reason: `its position belongs to events index ${cursor.index_uuid}, not the current ${indexUuid}`,
     };
   }
-  // Trust the scan position only within this generation and at or below the checkpoint.
-  const scanned = scan?.generation === generation && scan.position <= checkpoint;
+  // Trust the scan position only within this events index and at or below the checkpoint.
+  const scanned = scan?.indexUuid === indexUuid && scan.position <= checkpoint;
   const position = Math.max(cursor.seq_no, scanned ? scan.position : -1);
   if (position < retentionFence) {
     const lost = { reason: 'retention', fromSeqNo: position + 1, toSeqNo: retentionFence } as const;
-    return { type: 'lost', position, work: { kind: 'lost', id, generation, lost } };
+    return { type: 'lost', position, work: { kind: 'lost', id, indexUuid, lost } };
   }
   if (position <= checkpoint) return { type: 'read', position };
   // A primary failover can briefly report a lower checkpoint; longer means lost writes.
@@ -143,19 +143,19 @@ export interface Pages {
 
 /**
  * Turns sub-search pages into work (`DurableLog.tla`: SEARCHFold). The bracket discards every
- * page if the generation changed, and a page whose start a deletion may have passed.
+ * page if the events index UUID changed, and a page whose start a deletion may have passed.
  */
 export const planPages = (
   groups: readonly Group[],
-  { generation, checkpoint }: Reads,
+  { indexUuid, checkpoint }: Reads,
   items: readonly SearchItem[],
-  generationAfter: string | undefined,
+  indexUuidAfter: string | undefined,
   retentionFence: number,
   attemptOf: (id: string) => number
 ): Pages => {
   const work: Work[] = [];
   const scanned = new Map<string, number>();
-  if (generationAfter !== generation) return { work, scanned, more: true };
+  if (indexUuidAfter !== indexUuid) return { work, scanned, more: true };
   let more = false;
   let failure: string | undefined;
   groups.forEach((group, i) => {
@@ -177,7 +177,7 @@ export const planPages = (
       const [head, ...rest] = events.filter((event) => event.topic === topic);
       if (head) {
         const attempt = attemptOf(id);
-        work.push({ kind: 'events', id, generation, events: [head, ...rest], scannedTo, attempt });
+        work.push({ kind: 'events', id, indexUuid, events: [head, ...rest], scannedTo, attempt });
       } else {
         scanned.set(id, scannedTo);
       }
@@ -252,8 +252,8 @@ export const planCommit = (
     if (status.type === 'STOPPED' || status.type === 'AHEAD') return [];
     const due =
       final || dirty !== undefined || now - knownSavedAt >= config.timings.lazyPersistInterval;
-    const { generation, position } = scan;
-    return due ? [{ id, generation, position }] : [];
+    const { indexUuid, position } = scan;
+    return due ? [{ id, indexUuid, position }] : [];
   });
 
 /**

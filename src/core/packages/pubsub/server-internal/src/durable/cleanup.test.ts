@@ -139,11 +139,11 @@ describe('runCleanup', () => {
     ['before the fence is raised', 'update'],
     ['before the UUID re-check', 'recheck'],
   ])(
-    'deletes nothing of a new generation when the log is replaced %s',
+    'deletes nothing of a replacement events index when the log is replaced %s',
     async (_, replacedBefore) => {
       const scripted = setup('oo');
       const { client, store } = scripted;
-      // The new generation reuses the fixed concrete name with matching id, seq_no and term.
+      // The replacement events index reuses the fixed concrete name with matching id, seq_no and term.
       let replaced = false;
       let getSettingsCalls = 0;
       store.fault = (__, api) => {
@@ -159,7 +159,7 @@ describe('runCleanup', () => {
       await expect(run(scripted)).resolves.toEqual({ deleted: 0, stopped: 'log_replaced' });
       expect(remaining(store)).toEqual([0, 1]);
       expect(store.writes.filter(({ type }) => type === 'delete')).toEqual([]);
-      // Every request after the generation was read went to the fixed concrete index.
+      // Every request after the events index was read went to the fixed concrete index.
       const targets = [
         ...client.fleet.globalCheckpoints.mock.calls.map(([{ index }]) => index),
         ...client.fleet.search.mock.calls.map(([args]) => args?.index),

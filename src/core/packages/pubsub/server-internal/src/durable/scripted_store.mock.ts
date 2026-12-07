@@ -22,7 +22,7 @@ export type StoreWrite =
 export type Fault = 'before' | 'after' | 'reject' | undefined;
 
 export interface ScriptedStore {
-  /** The current generation of the log: its `uuid`, and its concrete index name. */
+  /** The current events index: its `uuid`, and its concrete index name. */
   uuid: string;
   index: string;
   primaryTerm: number;
@@ -80,7 +80,7 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
     })) as never
   );
   const missing = { type: 'index_not_found_exception', reason: 'no such index' };
-  /** A request reaches the current generation by the alias or by its own concrete name only. */
+  /** A request reaches the current events index by the alias or by its own concrete name only. */
   const resolve = ({ index }: { index: string }): void => {
     if (index === EVENTS_INDEX || index === store.index) return;
     throw Object.assign(new Error(missing.reason), {
@@ -171,12 +171,12 @@ export const scriptedStore = (onWrite: (write: StoreWrite) => void = () => {}) =
 };
 
 /**
- * Replaces the log with a new generation holding `count` events under the same fixed concrete
+ * Replaces the events index with a new one holding `count` events under the same fixed concrete
  * name (`.kibana_pubsub_events_001`): only the index UUID tells them apart.
  */
 export const replaceLog = (store: ScriptedStore, count: number, acceptedAt: string): void => {
-  const generation = Number(store.uuid.slice(1)) + 1;
-  store.uuid = `u${generation}`;
+  const next = Number(store.uuid.slice(1)) + 1;
+  store.uuid = `u${next}`;
   store.index = EVENTS_CONCRETE_INDEX;
   store.events = [];
   store.checkpoint = -1;

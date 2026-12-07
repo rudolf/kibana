@@ -9,10 +9,10 @@ by a trace checker.
 
 | Term | Meaning |
 |---|---|
-| generation | One index behind the events alias (`.kibana_pubsub_events` → `.kibana_pubsub_events_001`), identified by its UUID. |
-| checkpoint | The global checkpoint of the generation: every read is bounded by it. |
-| retention fence | Position at or below which events of a generation may be deleted. Raised before any delete. |
-| saved position | The cursor document of a key. Writes are a maximum within a generation. |
+| events index / index UUID | The single index behind the events alias (`.kibana_pubsub_events` → `.kibana_pubsub_events_001`), identified by its UUID. |
+| checkpoint | The global checkpoint of the events index: every read is bounded by it. |
+| retention fence | Position at or below which events of an events index may be deleted. Raised before any delete. |
+| saved position | The cursor document of a key. Writes are a maximum within an events index. |
 | known saved position | The saved position as this node last read or wrote it. |
 | scan position | How far this node has handled or scanned a key, in memory. |
 | node scope | A key every node runs for itself. It has no saved position: its scan position starts at the checkpoint the node started with, is validated like a cursor at every READ, is never written, and is gone with the process. |
@@ -47,9 +47,9 @@ node without the background-tasks role writes only the events it publishes.
 
 | `DurableLog.tla` | Code |
 |---|---|
-| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `loopActions.read`: admission and settlement facts, then the checkpoint, the generation, the cursors and the fence, in that order |
+| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `loopActions.read`: admission and settlement facts, then the checkpoint, the events index UUID, the cursors and the fence, in that order |
 | `READFold` | `read` in `loop_machine.ts`, with `admitRead` and `validate` |
-| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `loopActions.search`: the pages, then the generation and the fence again |
+| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `loopActions.search`: the pages, then the events index UUID and the fence again |
 | `SEARCHFold` | `searched`, with `planPages` |
 | `DELIVERInvoke`, `DELIVERComplete`, `DELIVERFail` | `deliverEvents` in `deliver.ts`: outcome `handled` or `failed` |
 | `DELIVERReportStart`, `DELIVERReportDone` | `reportLost`: outcome `reportedLost` with its `recoveryTarget` |
@@ -60,12 +60,12 @@ node without the background-tasks role writes only the events it publishes.
 | `COMMITSubmit`, `COMMITSkip` | `planCommit`, `loopActions.commit`, `submitPositions` |
 | `CursorApply` | The cursor script in `state_store.ts`: `updated` or `noop` per write |
 | `CursorAck`, `COMMITFold` | `acknowledge`, `committed` |
-| `CleanIdentity` | `readGeneration` at the start of `runCleanup` |
-| `CleanCheckpoint`, `CleanSearch` | `expiredPage`, on the generation's concrete index |
+| `CleanIdentity` | `readEventsIndex` at the start of `runCleanup` |
+| `CleanCheckpoint`, `CleanSearch` | `expiredPage`, on the events index's concrete name |
 | `CleanRaise` | `raiseFence` |
-| `CleanRecheck` | `readGeneration` immediately before the bulk delete; a replacement between this re-check and the delete is the accepted §13 disaster case (`Alias` / `ReusedName` in the spec) |
+| `CleanRecheck` | `readEventsIndex` immediately before the bulk delete; a replacement between this re-check and the delete is the accepted §13 disaster case (`Alias` / `ReusedName` in the spec) |
 | `CleanDelete` | The conditional bulk delete on the fixed concrete index (`.kibana_pubsub_events_001`) |
-| `Replace`, `FailLoud` | `validate` stops a key whose cursor is of another generation; `StorageLost` stops every key |
+| `Replace`, `FailLoud` | `validate` stops a key whose cursor belongs to another events index UUID; `StorageLost` stops every key |
 
 | `Handoff.tla` (variant a) | Code |
 |---|---|

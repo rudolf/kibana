@@ -211,7 +211,7 @@ export class DurableRuntime {
     });
   }
 
-  private startLoop({ generation, checkpoint }: StartPosition): void {
+  private startLoop({ indexUuid, checkpoint }: StartPosition): void {
     const { client, clock, timings, logger, maxConcurrentHandlers } = this.options;
     const now = () => clock.monotonic();
     const config = { keys: this.infos, timings };
@@ -245,7 +245,7 @@ export class DurableRuntime {
       [...this.infos.values()].map(({ id, cluster }) => [
         id,
         // Node scope begins where the log stood at startup; cluster scope at its cursor.
-        initialRecord(at, cluster ? undefined : { generation, position: checkpoint }),
+        initialRecord(at, cluster ? undefined : { indexUuid, position: checkpoint }),
       ])
     );
     this.loop = this.drive('consumption', loopMachine(actions, config, this.keys), (step) => {

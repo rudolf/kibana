@@ -53,11 +53,11 @@ const STATE_MAPPINGS: MappingTypeMapping = {
 };
 
 /**
- * A generation of the log (`DurableLog.tla`: log): the one index behind the events alias. Its
- * `uuid` names it in cursors and fences; its concrete `index` name is fixed
- * (`.kibana_pubsub_events_001`), so a recreated or restored index keeps the name with a new UUID.
+ * The events index behind the events alias (`DurableLog.tla`: log). Its `uuid` identifies it in
+ * cursors and fences; its concrete `index` name is fixed (`.kibana_pubsub_events_001`), so a
+ * recreated or restored index keeps the name with a new UUID.
  */
-export interface Generation {
+export interface EventsIndex {
   readonly uuid: string;
   readonly index: string;
   readonly shards: number;
@@ -140,10 +140,10 @@ export const classifyStorage = (
 };
 
 /**
- * Reads the current generation behind the events alias. Throws `StorageLost` if there is none,
+ * Reads the current events index behind the events alias. Throws `StorageLost` if there is none,
  * or if the alias resolves to several indices: then there is no single log to read.
  */
-export const readGeneration = async (client: ElasticsearchClient): Promise<Generation> => {
+export const readEventsIndex = async (client: ElasticsearchClient): Promise<EventsIndex> => {
   let response;
   try {
     response = await client.indices.getSettings({
@@ -271,7 +271,7 @@ export const ensureStorage = async ({
     if (!(await waitUntilReadable(client))) {
       return { type: 'retryable', error: `pubsub indices are not readable after ${READY_TIMEOUT}` };
     }
-    const { uuid, shards } = await readGeneration(client);
+    const { uuid, shards } = await readEventsIndex(client);
     if (shards === 1) return { type: 'ready', uuid };
     const reason = `Index "${EVENTS_INDEX}" has ${shards} shards; exactly 1 is required`;
     return { type: 'unusable', reason };
@@ -282,9 +282,9 @@ export const ensureStorage = async ({
 };
 
 /**
- * Reads the global checkpoint (−1 when empty) of the current generation, or of the generation
- * with the concrete `index` name. With `after`, a long-poll that resolves once the checkpoint
- * moves past it or the timeout passes.
+ * Reads the global checkpoint (−1 when empty) of the current events index, or of the concrete
+ * `index` name. With `after`, a long-poll that resolves once the checkpoint moves past it or the
+ * timeout passes.
  */
 export const readCheckpoint = async (
   client: ElasticsearchClient,

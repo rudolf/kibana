@@ -36,7 +36,7 @@ const ok = (outcome: StartupResult['outcome'], sample = 0.5): ActionResult<Start
   completedAt: 0,
 });
 const retryable = { type: 'retryable', error: '503' } as const;
-const start = { generation: 'u1', checkpoint: 7 };
+const start = { indexUuid: 'u1', checkpoint: 7 };
 const ready = { type: 'ready', start } as const;
 const active: StartupState = { type: 'ACTIVE', start };
 

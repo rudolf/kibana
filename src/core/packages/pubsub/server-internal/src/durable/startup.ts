@@ -36,7 +36,7 @@ import { ensureCursor } from './state_store';
  * handle what is stored after it, and nothing from before.
  */
 export interface StartPosition {
-  readonly generation: string;
+  readonly indexUuid: string;
   readonly checkpoint: number;
 }
 
@@ -145,7 +145,7 @@ const initialise = async (
     for (const key of clusterKeys) {
       await ensureCursor(client, { key, uuid, seqNo: checkpoint });
     }
-    return { type: 'ready', start: { generation: uuid, checkpoint } };
+    return { type: 'ready', start: { indexUuid: uuid, checkpoint } };
   } catch (error) {
     return retryableOutcome(error);
   }

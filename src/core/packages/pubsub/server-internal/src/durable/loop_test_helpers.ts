@@ -32,7 +32,7 @@ export const record = (overrides: Partial<KeyRecord> = {}): KeyRecord => ({
   ...initialRecord(0),
   ...overrides,
 });
-export const scanAt = (position: number, generation = 'u1') => ({ generation, position });
+export const scanAt = (position: number, indexUuid = 'u1') => ({ indexUuid, position });
 
 export const event = (seqNo: number, topic = 'orders'): StoredEvent => ({
   seqNo,
@@ -49,7 +49,7 @@ export const cursor = (seqNo: number, uuid = 'u1'): CursorDoc => ({
 });
 export const reads = (overrides: Partial<Reads> = {}): Reads => ({
   checkpoint: 10,
-  generation: 'u1',
+  indexUuid: 'u1',
   // Only the cluster-scope key has a cursor.
   cursors: new Map([[C, cursor(4)]]),
   retentionFence: -1,
