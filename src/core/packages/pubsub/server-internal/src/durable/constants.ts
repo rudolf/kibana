@@ -18,7 +18,12 @@ export const STATE_INDEX = '.kibana-pubsub-state';
  * is handled.
  *
  * There are two knobs. Everything else is derived from them or fixed here, so the relations
- * between timings cannot be broken by choosing a value.
+ * between timings cannot be broken by choosing a value. By role:
+ * - safety: none;
+ * - liveness: `selfLivenessTimeout` and `peerLivenessTimeout`, derived from `heartbeatInterval`;
+ * - handoff: `joinWait`, derived from both knobs and the fixed handoff budgets;
+ * - handler contract: `handlerTimeout`;
+ * - pure tuning: `Tuning`, fixed.
  */
 export interface TimingKnobs {
   /** H: a node reads the view and heartbeats this often. Liveness and the join wait follow. */

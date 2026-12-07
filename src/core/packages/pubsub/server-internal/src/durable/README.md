@@ -66,7 +66,7 @@ Cleanup, the node-scope touch and the checkpoint long-poll are plain repeated fu
 |---|---|
 | `ViewRead` | `membershipActions.viewRead`, folded by `membershipModel` in `VIEW` |
 | `Heartbeat` | `membershipActions.heartbeat`, folded in `HEARTBEAT`; sets `lastAckAt`, `joinAckAt` |
-| `JoinWait` | `joinWait(timings)` in `constants.ts` |
+| `JoinWait` | `timings.joinWait`, derived by `timingsFor` in `constants.ts` |
 | `Owner`, `Admitted` | `owns` in `membership.ts`; used by `admitRead` (READ) and `DeliverDeps.admitted` (Invoke) |
 | `Read`, `Invoke`, `Complete`, `Submit`, `Apply` | READ, `deliverEvents`, the `handled` outcome, COMMIT, the cursor script |
 | `A_MaySubmit` | Always true: what was earned is stored after admission ends |
@@ -74,16 +74,47 @@ Cleanup, the node-scope touch and the checkpoint long-poll are plain repeated fu
 | `Stop`, `Leave` | `DurableRuntime.stop`: final COMMIT, the membership machine ends, then the conditional delete of the node doc |
 | `RoundFirst` | Not implemented (the model's `FALSE`): a stalled node may replay once |
 
+## Timings
+
+Timings never decide whether the runtime is correct. Whatever their values, no event is skipped
+and no saved position moves back: a position is justified by what was read, and every write is
+a maximum. Timings decide only how often an event is handled twice, and how soon it is handled.
+
+There are two knobs (`TimingKnobs`). `timingsFor(knobs)` in `constants.ts` is the only way to
+build the timings the runtime reads, so a derived value cannot be set on its own.
+
+| Timing | Value | Role |
+|---|---|---|
+| `heartbeatInterval` (H) | knob, 10s | How often a node reads the view and heartbeats |
+| `handlerTimeout` | knob, 5s | Handler contract: a slower handler is abandoned |
+| `selfLivenessTimeout` | derived, 2H | A node starts no handler without a heartbeat acknowledged this recently |
+| `peerLivenessTimeout` | derived, 3H | A peer silent this long is dead; one H more, so a cut-off node has stopped itself first |
+| `joinWait` | derived, 20.5s | H + `REFRESH_BUDGET` + `DRAIN_BUDGET` + `handlerTimeout` + `COMMIT_MARGIN` + `HANDOFF_SLACK` |
+| `REFRESH_BUDGET` | fixed, 1s | The refresh interval of the indices: a view shows a heartbeat within it |
+| `DRAIN_BUDGET` | fixed, 1.5s | DELIVER starts nothing later than this, so a step lasts at most this plus `handlerTimeout` |
+| `COMMIT_MARGIN` | fixed, 0.5s | A cursor write on a healthy Elasticsearch |
+| `HANDOFF_SLACK` | fixed, 2.5s | Delays the budgets leave out: request latency, event-loop lag, a slow refresh or write |
+| `Tuning` (16 values) | fixed | Backoffs, lazy persistence, cleanup, graces, the long-poll. No relation a value could break (`timingsFor` checks the one bound, `staleDocAge` ≥ 3H); tests shorten them |
+
+`DRAIN_BUDGET` is fixed rather than a fraction of `handlerTimeout`: it trades events per cycle
+against how long positions stay unsaved, which does not depend on how long one handler may
+run. The long-poll (20s) is Kibana's default Elasticsearch request timeout less a 10s margin,
+and each poll request is sent with its own timeout of the poll plus that margin.
+
 ## Handoff (variant a)
 
-A joining node waits `joinWait = heartbeatInterval + refreshBudget + drainBudget +
-handlerTimeout + commitMargin + handoffSlack` (20.5s with the defaults) before it is admitted.
-`handoffSlack` (2.5s) absorbs delays outside the other budgets, such as request latency,
-event-loop lag or a slow refresh or cursor write; a delay beyond it can replay events only when
-it coincides with the worst phase of a join. In that time the
-old owner sees the joiner in a view, starts nothing new for the keys it lost, finishes what it
-had started and stores its positions. Nothing is discarded when admission ends: a position that
-was earned is always stored, because the write is a maximum.
+A joining node waits `joinWait` before it is admitted. In that time the old owner sees the
+joiner in a view (H + `REFRESH_BUDGET`), starts nothing new for the keys it lost, finishes the
+DELIVER it was in (`DRAIN_BUDGET` + `handlerTimeout`) and stores its positions
+(`COMMIT_MARGIN`). Nothing is discarded when admission ends: a position that was earned is
+always stored, because the write is a maximum. A delay beyond `HANDOFF_SLACK` can replay events
+only when it coincides with the worst phase of a join.
+
+The join wait is right only while DELIVER and COMMIT are as short as it assumes. That is the
+one coupling between a timing and the code, and two tests hold it: `deliver.test.ts` runs the
+real DELIVER with the slowest handlers it allows and fails if the step outlasts what the join
+wait covers; `handoff_timeline.test.ts` checks the derived relations and plays a join at every
+phase offset between the two nodes' rounds.
 
 Events are handled twice only when a timing assumption breaks (a stalled node, a slow
 Elasticsearch, a failed view read). Two signals count such overlaps and are logged as warnings

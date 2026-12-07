@@ -21,8 +21,8 @@ Pub/sub service implementation.
   logged with its slowest consumer. Cluster-scope positions are stored right after delivery.
 - Handoff: a cluster-scope consumer moves when a node joins or leaves. A joining node waits 20.5s
   (one heartbeat interval, a refresh, a full DELIVER, its position write and 2.5s of slack for
-  other delays) before it handles
-  anything, so the previous owner has finished and stored its position; a node always stores
+  other delays) before it handles anything, so the previous owner has finished and stored its
+  position; a node always stores
   what it handled, also after losing the consumer. A rolling restart therefore handles no event
   twice. Duplicates remain possible when a node stalls or Elasticsearch is slow: handlers must be
   idempotent. A node that notices such an overlap logs a warning ("overlapped with another
@@ -30,6 +30,11 @@ Pub/sub service implementation.
 
 Configuration: `pubsub.durable.enabled` (false), `pubsub.durable.retention` (7d; the shortest
 value on any cleaning node wins), `pubsub.durable.maxConcurrentHandlers` (5).
+
+Timings are not configurable. In the code there are two knobs, the heartbeat interval (10s) and
+the handler timeout (5s); liveness timeouts and the join wait are derived from them and the rest
+are fixed constants (`src/durable/constants.ts`, `src/durable/README.md`). No timing affects
+correctness: they only change how often an event is handled twice and how soon it is handled.
 
 Operations:
 
