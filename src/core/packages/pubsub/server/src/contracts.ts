@@ -91,14 +91,17 @@ export type PubSubHandler<TData> = (
  * Where each event of a durable topic is handled at least once, in publish order.
  *
  * - `cluster`: once in the cluster, on (usually) one Kibana node with the background tasks role.
- * - `node`: once on every Kibana node that has the subscription, UI nodes included. Each node keeps
- *   its own position: a restart that keeps `path.data` (same `kibana.uuid`) resumes and replays what
- *   it missed; a new `kibana.uuid` starts at the newest event, and so does a node that was away
- *   longer than the retention period (its position is collected).
+ *   The consumer's position is saved, so events published while no such node runs are handled
+ *   once one does. A new consumer starts at the newest event.
+ * - `node`: once on every Kibana node that has the subscription, UI nodes included, for every
+ *   event stored while that Kibana process runs. Each node keeps its position in memory and
+ *   starts at the newest event whenever it starts: events published before a node started or
+ *   while it was down are never delivered to it, also after a restart. Use it for state a
+ *   starting node builds afresh anyway (a cache to invalidate, a stream to notify).
  *
- * Both scopes save positions, retry at the head and call `onHistoryLost`. A new position starts at
- * the newest event. Events reach subscribers through Elasticsearch, including on the publishing
- * node, typically 1–2 seconds after `publish` resolves.
+ * Both scopes retry at the head and call `onHistoryLost` (a running node-scope consumer can
+ * still fall behind the retention period). Events reach subscribers through Elasticsearch,
+ * including on the publishing node, typically 1–2 seconds after `publish` resolves.
  *
  * @public
  */

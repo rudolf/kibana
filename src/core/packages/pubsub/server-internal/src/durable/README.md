@@ -15,6 +15,7 @@ by a trace checker.
 | saved position | The cursor document of a key. Writes are a maximum within a generation. |
 | known saved position | The saved position as this node last read or wrote it. |
 | scan position | How far this node has handled or scanned a key, in memory. |
+| node scope | A key every node runs for itself. It has no saved position: its scan position starts at the checkpoint the node started with, is validated like a cursor at every READ, is never written, and is gone with the process. |
 | commit candidate | A scan position to write: what was handled, a recovery target, or a scanned advance. |
 | recovery target | The fence a key continues after, once its history loss was reported. |
 | admitted | This node may start new work for a key now. A local predicate over its own view, not a lock: two nodes can be admitted at once. |
@@ -35,8 +36,12 @@ Three state-action machines, each a pure model plus actions, run by one driver
 - **consumption** (`loop_model.ts`, `loop_rules.ts`, `loop_machine.ts`, `loop_actions.ts`,
   `deliver.ts`): `WAIT → READ → SEARCH → DELIVER → COMMIT`, one loop for all keys of the node.
 
-Cleanup, the node-scope touch and the checkpoint long-poll are plain repeated functions
-(`cleanup.ts`, `repeat.ts`).
+Cleanup and the checkpoint long-poll are plain repeated functions (`cleanup.ts`, `repeat.ts`).
+
+Startup creates the storage and the cluster-scope cursors if they are missing, on every node,
+also one that will run none of them: it may publish before a node that does has started, and
+those events must not be skipped. Once they exist, startup writes nothing. After startup a
+node without the background-tasks role writes only the events it publishes.
 
 ## Spec action → code
 
@@ -94,7 +99,7 @@ build the timings the runtime reads, so a derived value cannot be set on its own
 | `DRAIN_BUDGET` | fixed, 1.5s | DELIVER starts nothing later than this, so a step lasts at most this plus `handlerTimeout` |
 | `COMMIT_MARGIN` | fixed, 0.5s | A cursor write on a healthy Elasticsearch |
 | `HANDOFF_SLACK` | fixed, 2.5s | Delays the budgets leave out: request latency, event-loop lag, a slow refresh or write |
-| `Tuning` (16 values) | fixed | Backoffs, lazy persistence, cleanup, graces, the long-poll. No relation a value could break (`timingsFor` checks the one bound, `staleDocAge` ≥ `peerLivenessTimeout`; the touch interval is capped at a quarter of the retention by `touchIntervalFor`); tests shorten them |
+| `Tuning` (15 values) | fixed | Backoffs, lazy persistence, cleanup, graces, the long-poll. No relation a value could break (`timingsFor` checks the one bound, `staleDocAge` ≥ `peerLivenessTimeout`; the touch interval is capped at a quarter of the retention by `touchIntervalFor`); tests shorten them |
 
 `DRAIN_BUDGET` is fixed rather than a fraction of `handlerTimeout`: it trades events per cycle
 against how long positions stay unsaved, which does not depend on how long one handler may

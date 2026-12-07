@@ -40,7 +40,7 @@ type SubscriptionHandler = (
 
 /** Dependencies of `start`; durable topics need Elasticsearch, the node roles and identity. */
 export interface PubSubStartDeps {
-  /** `kibana.uuid`: the node identity for membership and node-scope positions. */
+  /** `kibana.uuid`: the node identity for membership. */
   readonly kibanaUuid: string;
   readonly client: ElasticsearchClient;
   readonly serverless: boolean;

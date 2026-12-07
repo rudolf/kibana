@@ -6,9 +6,11 @@ Pub/sub service implementation.
 - Durable topics (`registerTopic(topic, { durable: true })`, experimental, off unless
   `pubsub.durable.enabled: true`): events are stored in `.kibana-pubsub-events`; every
   subscription sets `scope`. `cluster`: at least once in the cluster, on (usually) one
-  background-tasks node. `node`: at least once on every node with the subscription, with a
-  position per `kibana.uuid` (a restart that keeps `path.data` replays what it missed; positions
-  are stored at most every 60s and on shutdown). No local queue: subscribers on the publishing
+  background-tasks node. `node`: at least once on every node with the subscription, for
+  events stored while that Kibana process runs. Its position is in memory: a node starts at
+  the newest event whenever it starts and does not catch up on what was published while it
+  was down, and a UI node with only such subscriptions writes nothing to Elasticsearch but the
+  events it publishes. No local queue: subscribers on the publishing
   node also wait for the loop (~1–2s). A poison event stalls a node-scope consumer on every node
   until fixed or past retention. See `src/durable/README.md` (vocabulary, machines and how they
   map to the TLA+ specs) and the design "Coordination-free consumer runtime" (v4, §14).
@@ -50,7 +52,8 @@ Operations:
   an index is replaced, goes missing, its alias points to more than one index, or its history
   regresses, affected consumers stop with an error (they do not retry). Restore both indices or
   delete both, then restart Kibana.
-- Node-scope positions not touched for longer than retention are deleted by cleanup (running
-  nodes touch theirs at least hourly, and at least four times per retention); a `kibana.uuid` returning after that starts at the newest
-  event.
+- The state index holds one position per cluster-scope consumer, one retention fence per
+  events index and one document per running background-tasks node. Node-scope consumers store
+  nothing, so there is nothing to collect: the runtime deletes only a node's own document, at
+  shutdown.
 - Unsupported: duplicated `kibana.uuid` (cloned data directories).
