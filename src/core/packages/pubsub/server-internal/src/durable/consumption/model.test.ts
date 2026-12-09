@@ -455,6 +455,14 @@ describe('consumptionModel', () => {
     });
   });
 
+  describe('in DONE', () => {
+    it('stays DONE with no events', () => {
+      const next = step(states.DONE, { type: 'woken' });
+      expect(next.state).toEqual(states.DONE);
+      expect(next.event).toEqual([]);
+    });
+  });
+
   it.each<[ConsumptionState, ConsumptionOutcome]>([
     [states.WAIT, readOf()],
     [states.READ, { type: 'woken' }],

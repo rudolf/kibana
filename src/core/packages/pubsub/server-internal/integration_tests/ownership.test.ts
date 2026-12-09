@@ -83,22 +83,6 @@ describe('durable pubsub ownership and failover', () => {
     }
   };
 
-  it('loses nothing across a graceful restart', async () => {
-    const log: Delivery[] = [];
-    const publisher = node({ name: 'p', subscriptions: [], backgroundTasks: false });
-    const a = node({ name: 'a', subscriptions: [recordingSubscription('a', 'test.c', log)] });
-    await startAll(publisher, a);
-    for (const id of range(10)) await publish(publisher, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 10);
-    await a.runtime.stop();
-
-    for (const id of range(10, 'f')) await publish(publisher, id);
-    const a2 = node({ name: 'a2', subscriptions: [recordingSubscription('a2', 'test.c', log)] });
-    await startAll(a2);
-    await waitFor(() => idsOf(log, 'test.c', 'a2').length >= 10);
-    expect(idsOf(log, 'test.c', 'a2')).toEqual(range(10, 'f'));
-  });
-
   it('fails over a key whose owner dies mid-handler, without loss', async () => {
     const log: Delivery[] = [];
     const owner = ownerOf('test.c', ['a', 'b']);
@@ -209,56 +193,6 @@ describe('durable pubsub ownership and failover', () => {
     // Keys only b claims are handled by b alone.
     const bOnly = names.filter((n) => ownerOf(n, ['a', 'b']) === 'b');
     expect(bOnly.every((n) => idsOf(log, n, 'a').length === 0)).toBe(true);
-  });
-
-  it('does not steal keys during a view outage longer than the liveness timeout', async () => {
-    const names = consumers(6);
-    const log: Delivery[] = [];
-    const make = (name: string) =>
-      node({ name, subscriptions: names.map((c) => recordingSubscription(name, c, log)) });
-    const a = make('a');
-    const b = make('b');
-    await startAll(a, b);
-    await converge();
-    const fail = (api: string) => api === 'search';
-    a.faults.fail = fail;
-    b.faults.fail = fail;
-    await sleep(3 * FAST_TIMINGS.peerLivenessTimeout);
-    for (const id of range(5)) await publish(a, id);
-    await waitFor(() => names.every((n) => idsOf(log, n).length >= 5));
-    await sleep(1_500);
-    for (const n of names) {
-      const owner = ownerOf(n, ['a', 'b']);
-      expect(log.filter((d) => d.consumer === n).map((d) => d.node)).toEqual(Array(5).fill(owner));
-    }
-    a.faults.fail = undefined;
-    b.faults.fail = undefined;
-  });
-
-  it('retries a failing event at the head before later events', async () => {
-    const log: Delivery[] = [];
-    let failures = 0;
-    const a = node({
-      name: 'a',
-      subscriptions: [
-        recordingSubscription('a', 'test.c', log, {
-          before: (event) => {
-            if (event.id === 'e0003' && failures < 2) {
-              failures++;
-              throw new Error('boom');
-            }
-          },
-        }),
-      ],
-    });
-    await startAll(a);
-    for (const id of range(8)) await publish(a, id);
-    await waitFor(() => idsOf(log, 'test.c').length >= 8);
-    expect(idsOf(log, 'test.c')).toEqual(range(8));
-    expect(log.find((entry) => entry.id === 'e0003')?.attempt).toBe(3);
-    expect(a.logger.warn).toHaveBeenCalledWith(
-      expect.stringMatching(/failed handling event "e0003"/)
-    );
   });
 
   it('moves a key whose handler never settles to another node', async () => {

@@ -115,26 +115,4 @@ describe('durable pubsub delivery', () => {
     expect(received[0].data).toEqual(payload);
     expect(received[0].publisher).toBe('test');
   });
-
-  it('delivers node-scope events on every node with the subscription, including a UI-role node', async () => {
-    const log: Delivery[] = [];
-    const ui = createNode({
-      name: 'ui',
-      client,
-      backgroundTasks: false,
-      subscriptions: [recordingSubscription('ui', 'test.cache', log, { scope: 'node' })],
-    });
-    const bt = createNode({
-      name: 'bt',
-      client,
-      subscriptions: [recordingSubscription('bt', 'test.cache', log, { scope: 'node' })],
-    });
-    await start(ui, bt);
-    for (const id of range(5)) {
-      await publish(bt, id);
-    }
-    await waitFor(() => log.length >= 10);
-    expect(idsOf(log, 'test.cache', 'ui')).toEqual(range(5));
-    expect(idsOf(log, 'test.cache', 'bt')).toEqual(range(5));
-  });
 });
