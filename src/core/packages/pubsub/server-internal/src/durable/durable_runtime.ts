@@ -21,14 +21,21 @@ import {
   type DurableTimings,
 } from './constants';
 import { runCleanup } from './cleanup';
-import { deliver, deliverLimits, type DeliveryHandler, type KeySpec } from './deliver';
+import {
+  consumptionActions,
+  consumptionMachine,
+  deliver,
+  deliverLimits,
+  initialRecord,
+  type ConsumerInfo,
+  type Consumers,
+  type ConsumptionEvent,
+  type DeliveryHandler,
+  type KeySpec,
+} from './consumption';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
-import { loopActions } from './loop_actions';
-import { loopMachine } from './loop_machine';
-import type { KeyInfo, Keys, LoopEvent } from './loop_model';
-import { initialRecord } from './loop_rules';
 import {
   initialMembership,
   leave,
@@ -41,7 +48,7 @@ import { pollDelay, repeat } from './repeat';
 import { startupAction, startupMachine, type StartPosition, type StartupState } from './startup';
 import { WakeSignal } from './wake_signal';
 
-export type { DeliveryHandler } from './deliver';
+export type { DeliveryHandler } from './consumption';
 
 export interface DurableSubscription {
   readonly topic: string;
@@ -79,7 +86,7 @@ const { sleep } = realClock;
  */
 export class DurableRuntime {
   private readonly specs: ReadonlyMap<string, KeySpec>;
-  private readonly infos: ReadonlyMap<string, KeyInfo>;
+  private readonly infos: ReadonlyMap<string, ConsumerInfo>;
   /** Aborted at shutdown: no new invocations, waits end, handlers' signals abort. */
   private readonly stopping = new AbortController();
   /** Aborted at the end of the shutdown grace: running invocations are abandoned. */
@@ -92,7 +99,7 @@ export class DurableRuntime {
   /** Version of this node's last acknowledged heartbeat. */
   private nodeDoc: NodeDocVersion | undefined;
   private membershipRun: Promise<void> = Promise.resolve();
-  private keys: Keys = new Map();
+  private consumers: Consumers = new Map();
   private loop: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: DurableRuntimeOptions) {
@@ -228,7 +235,7 @@ export class DurableRuntime {
       abandon: this.abandon.signal,
       onHung: this.settlements.track,
     };
-    const actions = loopActions({
+    const actions = consumptionActions({
       client,
       config,
       wake: this.wake,
@@ -241,74 +248,93 @@ export class DurableRuntime {
       deliver: (work) => deliver(handlers, work),
     });
     const at = now();
-    this.keys = new Map(
+    this.consumers = new Map(
       [...this.infos.values()].map(({ id, cluster }) => [
         id,
         // Node scope begins where the log stood at startup; cluster scope at its cursor.
         initialRecord(at, cluster ? undefined : { indexUuid, position: checkpoint }),
       ])
     );
-    this.loop = this.drive('consumption', loopMachine(actions, config, this.keys), (step) => {
-      this.keys = step.state.keys;
-      if (!('type' in step.event)) this.report(step.event);
-    });
+    this.loop = this.drive(
+      'consumption',
+      consumptionMachine(actions, config, this.consumers),
+      (step) => {
+        this.consumers = step.state.consumers;
+        if (Array.isArray(step.event)) this.report(step.event);
+      }
+    );
   }
 
-  private report(event: LoopEvent): void {
-    const { failure, stopped, failed, stuck, delivered, committed, replays, unsaved } = event;
+  private report(events: readonly ConsumptionEvent[]): void {
     const { logger } = this.options;
     const name = (id: string) => {
       const spec = this.specs.get(id);
       return `Pubsub consumer "${spec?.consumer}" (scope: ${spec?.scope}) on topic "${spec?.topic}"`;
     };
-    if (failure) {
-      const backoff = failure.delay > 0 ? `, backing off ${failure.delay}ms` : '';
-      logger.warn(`Pubsub cycle failed${backoff}: ${failure.error}`);
-    }
-    stopped?.forEach(({ id, reason }) =>
-      logger.error(
-        `${name(id)} stopped: ${reason}. The pubsub indices were lost or replaced; ` +
-          'restore both or delete both and restart Kibana.'
-      )
-    );
-    failed?.forEach(({ id, what, attempt, delay, error }) =>
-      logger.warn(
-        `${name(id)} failed ${what} (attempt ${attempt}), retrying in ${delay}ms: ${error}`
-      )
-    );
-    stuck?.forEach((id) => logger.warn(`${name(id)} is not progressing.`));
-    replays?.forEach(({ id, signal, position }) => {
-      this.replays += 1;
-      // Another node ran the key too: its events up to `position` may have been handled twice.
-      const how =
-        signal === 'noop'
-          ? `the position ${position} it stored was saved already`
-          : `the saved position moved to ${position} while this node ran it`;
-      logger.warn(
-        `${name(id)} overlapped with another node: ${how}. Events may have been handled twice ` +
-          `(overlaps on this node so far: ${this.replays}).`
-      );
-    });
-    if (committed && committed.duration > SLOW_COMMIT_WARNING) {
-      logger.warn(
-        `Pubsub took ${committed.duration}ms to store positions; a handoff during such a ` +
-          'write can handle events twice.'
-      );
-    }
-    unsaved?.forEach(({ id, position }) =>
-      logger.error(
-        `${name(id)} could not store its position ${position} at shutdown; ` +
-          'the events after its saved position will be handled again.'
-      )
-    );
-    if (delivered) {
-      const { duration, slowest } = delivered;
-      logger.debug(`Pubsub DELIVER took ${duration}ms.`);
-      if (duration > SLOW_DELIVER_WARNING && slowest) {
-        logger.warn(
-          `Pubsub delivery took ${duration}ms, delaying other consumers on this node; ` +
-            `slowest: ${name(slowest)}. Handlers should be cheap side effects.`
-        );
+    for (const event of events) {
+      switch (event.type) {
+        case 'cycleFailed': {
+          const backoff = event.delay > 0 ? `, backing off ${event.delay}ms` : '';
+          logger.warn(`Pubsub cycle failed${backoff}: ${event.error}`);
+          break;
+        }
+        case 'consumerStopped':
+          logger.error(
+            `${name(event.id)} stopped: ${
+              event.reason
+            }. The pubsub indices were lost or replaced; ` +
+              'restore both or delete both and restart Kibana.'
+          );
+          break;
+        case 'consumerFailed': {
+          const { id, what, attempt, delay, error } = event.failure;
+          logger.warn(
+            `${name(id)} failed ${what} (attempt ${attempt}), retrying in ${delay}ms: ${error}`
+          );
+          break;
+        }
+        case 'consumerStuck':
+          logger.warn(`${name(event.id)} is not progressing.`);
+          break;
+        case 'replayDetected': {
+          const { id, signal, position } = event.replay;
+          this.replays += 1;
+          const how =
+            signal === 'noop'
+              ? `the position ${position} it stored was saved already`
+              : `the saved position moved to ${position} while this node ran it`;
+          logger.warn(
+            `${name(
+              id
+            )} overlapped with another node: ${how}. Events may have been handled twice ` +
+              `(overlaps on this node so far: ${this.replays}).`
+          );
+          break;
+        }
+        case 'committed':
+          if (event.duration > SLOW_COMMIT_WARNING) {
+            logger.warn(
+              `Pubsub took ${event.duration}ms to store positions; a handoff during such a ` +
+                'write can handle events twice.'
+            );
+          }
+          break;
+        case 'unsavedAtShutdown':
+          logger.error(
+            `${name(event.candidate.id)} could not store its position ${
+              event.candidate.position
+            } at shutdown; ` + 'the events after its saved position will be handled again.'
+          );
+          break;
+        case 'delivered':
+          logger.debug(`Pubsub DELIVER took ${event.duration}ms.`);
+          if (event.duration > SLOW_DELIVER_WARNING && event.slowest) {
+            logger.warn(
+              `Pubsub delivery took ${event.duration}ms, delaying other consumers on this node; ` +
+                `slowest: ${name(event.slowest)}. Handlers should be cheap side effects.`
+            );
+          }
+          break;
       }
     }
   }
@@ -356,7 +382,7 @@ export class DurableRuntime {
     if (!backgroundTasks) return [];
     const now = clock.monotonic();
     const offered = [...this.infos.values()].filter(({ id, cluster }) => {
-      const status = this.keys.get(id)?.status;
+      const status = this.consumers.get(id)?.status;
       return cluster && !(status?.type === 'HUNG' && now - status.since > timings.hungGrace);
     });
     return [CLEANUP_KEY, ...offered.map(({ id }) => id)];

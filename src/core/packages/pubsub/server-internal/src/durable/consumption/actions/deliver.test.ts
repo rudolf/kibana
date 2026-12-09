@@ -15,7 +15,7 @@ import {
   REFRESH_BUDGET,
   timingsFor,
   type TimingKnobs,
-} from './constants';
+} from '../../constants';
 import {
   deliver,
   deliverLimits,
@@ -23,9 +23,9 @@ import {
   type DeliveryHandler,
   type KeySpec,
 } from './deliver';
-import type { Work } from './loop_model';
-import { event } from './loop_test_helpers';
-import { scheduler, type Scheduler } from './scheduler_test_helpers';
+import type { Work } from '../state';
+import { event } from '../test_helpers';
+import { scheduler, type Scheduler } from '../../scheduler_test_helpers';
 
 const TIMEOUT = 5_000;
 const DEADLINE = 1_500;

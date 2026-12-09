@@ -7,18 +7,18 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { DEFAULT_TIMINGS } from './constants';
-import type { StoredEvent } from './event_store';
-import type { KeyRecord, LoopConfig, Reads } from './loop_model';
-import { initialRecord } from './loop_rules';
-import type { CursorDoc } from './state_store';
+import { DEFAULT_TIMINGS } from '../constants';
+import type { StoredEvent } from '../event_store';
+import type { CursorDoc } from '../state_store';
+import { initialRecord } from './consumer';
+import type { ConsumerRecord, ConsumptionConfig, Reads } from './state';
 
 /** Fixtures shared by the consumption machine's tests. */
 export const timings = DEFAULT_TIMINGS;
 /** A cluster-scope key and a node-scope key on topic `orders`. */
 export const C = 'p.c:orders';
 export const N = 'p.n:orders';
-export const config: LoopConfig = {
+export const config: ConsumptionConfig = {
   keys: new Map([
     [C, { id: C, topic: 'orders', cluster: true }],
     [N, { id: N, topic: 'orders', cluster: false }],
@@ -28,7 +28,7 @@ export const config: LoopConfig = {
 export const OWNED: ReadonlySet<string> = new Set([C]);
 export const NONE: ReadonlySet<string> = new Set();
 
-export const record = (overrides: Partial<KeyRecord> = {}): KeyRecord => ({
+export const record = (overrides: Partial<ConsumerRecord> = {}): ConsumerRecord => ({
   ...initialRecord(0),
   ...overrides,
 });

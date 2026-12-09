@@ -8,13 +8,14 @@
  */
 
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
-import type { DurableTimings } from './constants';
-import type { StoredEvent } from './event_store';
-import type { CursorDoc } from './state_store';
+import type { DurableTimings } from '../constants';
+import type { StoredEvent } from '../event_store';
+import type { CursorDoc } from '../state_store';
 
 /**
- * Data of the node's consumption machine (§14): one plain record per key, each phase's payload,
- * and the actions' results. Pure rules live in `loop_rules.ts`, the model in `loop_machine.ts`.
+ * State types of the node's consumption machine (§14): one flat type per control state carrying
+ * only the data whose invariant holds there, plus the per-consumer record and named action
+ * outcomes.
  *
  * Vocabulary, shared with `DurableLog.tla` and `Handoff.tla`: `indexUuid` is the events index
  * UUID; the `checkpoint` bounds every read; the `retentionFence` is the position at or below
@@ -26,17 +27,29 @@ import type { CursorDoc } from './state_store';
  * with and is all there is: it is validated like a cursor, never written, and gone with the
  * process.
  */
-export type KeyStatus =
+export type ConsumerStatus =
   | { readonly type: 'READY' }
   /** The saved position is above the checkpoint (a primary failover), since `since`. */
   | { readonly type: 'AHEAD'; readonly since: number }
+  /** History loss detected by SEARCH, to be reported in DELIVER. */
+  | { readonly type: 'LOSING'; readonly indexUuid: string; readonly lost: PubSubHistoryLost }
+  /** Events found by SEARCH, to be delivered in DELIVER. */
+  | {
+      readonly type: 'DELIVERING';
+      readonly indexUuid: string;
+      readonly events: readonly [StoredEvent, ...StoredEvent[]];
+      /** Attempt of the head event (1 on its first try). */
+      readonly attempt: number;
+      /** Position reached once every event is handled (the checkpoint, for a short page). */
+      readonly scannedTo: number;
+    }
   /** Retry the head after `until`. */
   | { readonly type: 'BACKOFF'; readonly until: number }
   /** A timed-out invocation has not settled since `since`; then BACKOFF until `until`. */
   | { readonly type: 'HUNG'; readonly since: number; readonly until: number }
   | { readonly type: 'STOPPED'; readonly reason: string };
 
-export interface KeyRecord {
+export interface ConsumerRecord {
   /** Handled or scanned through, in memory, in this events index. */
   readonly scan?: { readonly indexUuid: string; readonly position: number };
   /**
@@ -57,12 +70,13 @@ export interface KeyRecord {
   readonly attempts: number;
   readonly lastProgressAt: number;
   readonly warnedAt?: number;
-  readonly status: KeyStatus;
+  readonly status: ConsumerStatus;
 }
-export type Keys = ReadonlyMap<string, KeyRecord>;
 
-/** What never changes about a key. */
-export interface KeyInfo {
+export type Consumers = ReadonlyMap<string, ConsumerRecord>;
+
+/** What never changes about a consumer key. */
+export interface ConsumerInfo {
   readonly id: string;
   readonly topic: string;
   /**
@@ -72,8 +86,8 @@ export interface KeyInfo {
   readonly cluster: boolean;
 }
 
-export interface LoopConfig {
-  readonly keys: ReadonlyMap<string, KeyInfo>;
+export interface ConsumptionConfig {
+  readonly keys: ReadonlyMap<string, ConsumerInfo>;
   readonly timings: DurableTimings;
 }
 
@@ -95,7 +109,7 @@ export type Work =
       readonly lost: PubSubHistoryLost;
     };
 
-/** Keys sharing a start position share one sub-search, whatever their topics. */
+/** Consumers sharing a start position share one sub-search, whatever their topics. */
 export interface Group {
   readonly from: number;
   readonly keys: ReadonlyArray<{ readonly id: string; readonly topic: string }>;
@@ -119,7 +133,7 @@ export interface Failure {
   readonly timedOut: boolean;
 }
 
-/** One key's DELIVER outcome: what was invoked, and what that earned. */
+/** One consumer's DELIVER outcome: what was invoked, and what that earned. */
 export type Outcome =
   /** Nothing was invoked: the deadline passed, the node is stopping or is not admitted. */
   | { readonly type: 'none'; readonly id: string }
@@ -157,48 +171,85 @@ export interface CursorWrite {
   readonly error?: string;
 }
 
-interface Base {
-  readonly keys: Keys;
+/*
+ * Control states: one interface per control state carrying only the data valid there.
+ */
+
+interface CycleState {
+  readonly consumers: Consumers;
   /** Consecutive failed cycles, for backpressure. */
   readonly errors: number;
 }
-export type LoopState =
-  /** Sleep `pause`, then wait up to `idle` for a wake (none when more work is known). */
-  | (Base & { readonly phase: 'WAIT'; readonly pause: number; readonly idle: number })
-  | (Base & { readonly phase: 'READ' })
-  | (Base & {
-      readonly phase: 'SEARCH';
-      readonly reads: Reads;
-      readonly groups: readonly Group[];
-    })
-  | (Base & {
-      readonly phase: 'DELIVER';
-      readonly work: readonly Work[];
-      readonly more: boolean;
-      /** A sub-search failed: back off after this cycle. */
-      readonly failure?: string;
-    })
-  | (Base & {
-      readonly phase: 'COMMIT';
-      /** More work is known: skip waiting for a wake. */
-      readonly more: boolean;
-      /** The cycle failed with this error: back off after committing. */
-      readonly failure?: string;
-      /** Shutdown: store every candidate, then DONE. */
-      readonly final: boolean;
-    })
-  | (Base & { readonly phase: 'DONE' });
 
-/** Facts every action result carries. */
-interface Facts {
+/** Sleep `pause`, then wait up to `idle` for a wake (none when more work is known). */
+export interface WaitState extends CycleState {
+  readonly controlState: 'WAIT';
+  readonly pause: number;
+  readonly idle: number;
+}
+
+export interface ReadState extends CycleState {
+  readonly controlState: 'READ';
+}
+
+export interface SearchState extends CycleState {
+  readonly controlState: 'SEARCH';
+  readonly reads: Reads;
+  readonly groups: readonly Group[];
+}
+
+export interface DeliverState extends CycleState {
+  readonly controlState: 'DELIVER';
+  readonly work: readonly Work[];
+  /** More work is known (a full page): skip waiting for a wake after COMMIT. */
+  readonly more: boolean;
+}
+
+export interface CommitState extends CycleState {
+  readonly controlState: 'COMMIT';
+  /** More work is known: skip waiting for a wake. */
+  readonly more: boolean;
+}
+
+/** Shutdown: store every candidate, report anything left unsaved, then DONE. */
+export interface FinalCommitState {
+  readonly controlState: 'FINAL_COMMIT';
+  readonly consumers: Consumers;
+}
+
+export interface DoneState {
+  readonly controlState: 'DONE';
+  readonly consumers: Consumers;
+}
+
+export type ConsumptionState =
+  | WaitState
+  | ReadState
+  | SearchState
+  | DeliverState
+  | CommitState
+  | FinalCommitState
+  | DoneState;
+
+export type ConsumptionControlState = ConsumptionState['controlState'];
+export type ConsumptionActionState = Exclude<ConsumptionControlState, 'DONE'>;
+
+/*
+ * Named outcomes per action, plus the boundary facts attached by the action wrapper.
+ */
+
+export interface ActionFacts {
   /** The node is shutting down. */
   readonly stopping: boolean;
   /** A random sample in [0, 1) for backoff jitter, drawn at the action boundary. */
   readonly sample: number;
 }
-/** What an action found; the guard adds the facts. */
-export type LoopOutput =
+
+export type WaitOutcome =
   | { readonly type: 'woken' }
+  | { readonly type: 'retryable'; readonly error: string };
+
+export type ReadOutcome =
   | {
       readonly type: 'read';
       /** Cluster-scope keys this node is admitted for now. */
@@ -209,31 +260,50 @@ export type LoopOutput =
       readonly at: number;
       /** Absent when no key could read. */
       readonly reads?: Reads;
-      /** The events or state index is gone: every key stops. */
-      readonly storageLost?: string;
     }
+  | { readonly type: 'storage_lost'; readonly reason: string }
+  | { readonly type: 'retryable'; readonly error: string };
+
+export type SearchOutcome =
   | {
       readonly type: 'searched';
       readonly items: readonly SearchItem[];
-      /** Bracket: events index UUID (absent if the events index is gone) and fence after the search. */
-      readonly indexUuidAfter: string | undefined;
       readonly retentionFence: number;
     }
+  | { readonly type: 'index_replaced' }
+  | { readonly type: 'retryable'; readonly error: string };
+
+export type DeliverOutcome =
   | {
       readonly type: 'delivered';
       readonly outcomes: readonly Outcome[];
       readonly duration: number;
       readonly slowest?: string;
     }
+  | { readonly type: 'retryable'; readonly error: string };
+
+export type CommitOutcome =
   | {
       readonly type: 'committed';
       readonly writes: readonly CursorWrite[];
       readonly duration: number;
     }
-  | { readonly type: 'failed'; readonly error: string };
-export type LoopResult = Facts & LoopOutput;
+  | { readonly type: 'retryable'; readonly error: string };
 
-export interface KeyFailure extends Failure {
+export type ConsumptionOutcome =
+  | WaitOutcome
+  | ReadOutcome
+  | SearchOutcome
+  | DeliverOutcome
+  | CommitOutcome;
+
+export type ConsumptionResult = ActionFacts & ConsumptionOutcome;
+
+/*
+ * Typed events emitted by the model (Lamport's augmented state), for logging and tests.
+ */
+
+export interface ConsumerFailure extends Failure {
   readonly id: string;
   readonly attempt: number;
   readonly delay: number;
@@ -250,16 +320,12 @@ export interface ReplaySignal {
   readonly position: number;
 }
 
-/** What a step reports, for logging. */
-export interface LoopEvent {
-  readonly failure?: { readonly error: string; readonly delay: number };
-  readonly stopped?: ReadonlyArray<{ readonly id: string; readonly reason: string }>;
-  readonly failed?: readonly KeyFailure[];
-  /** Keys failing or hung without progress for the warning interval. */
-  readonly stuck?: readonly string[];
-  readonly delivered?: { readonly duration: number; readonly slowest?: string };
-  readonly committed?: { readonly duration: number };
-  readonly replays?: readonly ReplaySignal[];
-  /** Shutdown ended with these candidates unsaved: their events are handled again. */
-  readonly unsaved?: readonly CommitCandidate[];
-}
+export type ConsumptionEvent =
+  | { readonly type: 'cycleFailed'; readonly error: string; readonly delay: number }
+  | { readonly type: 'consumerStopped'; readonly id: string; readonly reason: string }
+  | { readonly type: 'consumerFailed'; readonly failure: ConsumerFailure }
+  | { readonly type: 'consumerStuck'; readonly id: string }
+  | { readonly type: 'delivered'; readonly duration: number; readonly slowest?: string }
+  | { readonly type: 'committed'; readonly duration: number }
+  | { readonly type: 'replayDetected'; readonly replay: ReplaySignal }
+  | { readonly type: 'unsavedAtShutdown'; readonly candidate: CommitCandidate };

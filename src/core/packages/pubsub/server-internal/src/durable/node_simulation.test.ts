@@ -11,13 +11,24 @@ import { run, type Step } from '@kbn/core-base-server-internal';
 import { loggerMock } from '@kbn/logging-mocks';
 import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
-import { deliver, deliverLimits, type DeliveryHandler, type KeySpec } from './deliver';
+import {
+  consumptionMachine,
+  deliver,
+  deliverLimits,
+  initialRecord,
+  planCommit,
+  readableIds,
+  submitPositions,
+  withFacts,
+  type ConsumerRecord,
+  type ConsumptionActions,
+  type ConsumptionEvent,
+  type ConsumptionState,
+  type DeliveryHandler,
+  type KeySpec,
+} from './consumption';
+import { C, config, N, timings } from './consumption/test_helpers';
 import { settlements } from './invoke';
-import { submitPositions, withFacts } from './loop_actions';
-import { loopMachine, type LoopActions } from './loop_machine';
-import type { KeyRecord, LoopEvent, LoopState } from './loop_model';
-import { initialRecord, planCommit, readableIds } from './loop_rules';
-import { C, config, N, timings } from './loop_test_helpers';
 import { scheduler } from './scheduler_test_helpers';
 import { append, scriptedStore } from './scripted_store.mock';
 import { WakeSignal } from './wake_signal';
@@ -66,7 +77,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     [N, spec(N, 'node')],
   ]);
   const guard = withFacts(stop.signal, () => 0.5);
-  const actions: LoopActions = {
+  const actions: ConsumptionActions = {
     wait: (pause, idle) =>
       guard(async () => {
         await time.sleep(pause, stop.signal);
@@ -91,20 +102,21 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
         const { checkpoint, uuid: indexUuid } = es;
         return { ...facts, reads: { checkpoint, indexUuid, cursors } };
       }),
-    search: ({ checkpoint }, groups) =>
+    search: ({ checkpoint, indexUuid }, groups) =>
       guard(async () => {
         if (es.failSearches > 0) {
           es.failSearches -= 1;
           throw new Error('search failed');
         }
         await es.onSearch?.();
+        if (es.uuid !== indexUuid) return { type: 'index_replaced' };
         const items = groups.map(({ from }) => ({
           ok: true as const,
           events: es.events
             .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
             .slice(0, PAGE_SIZE),
         }));
-        return { type: 'searched', items, indexUuidAfter: es.uuid, retentionFence: fence() };
+        return { type: 'searched', items, retentionFence: fence() };
       }),
     deliver: (work) =>
       guard(async () => ({
@@ -141,9 +153,10 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     [C, initialRecord(0)],
     [N, initialRecord(0, { indexUuid: 'u1', position: 4 })],
   ]);
-  const steps: Array<Step<LoopState, LoopEvent | { type: 'initial' }>> = [];
+  const steps: Array<Step<ConsumptionState, readonly ConsumptionEvent[] | { type: 'initial' }>> =
+    [];
   const done = (async () => {
-    for await (const step of run(loopMachine(actions, config, keys), time)) {
+    for await (const step of run(consumptionMachine(actions, config, keys), time)) {
       steps.push(step);
     }
   })();
@@ -155,8 +168,8 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     handlers,
     logger,
     steps,
-    key: (id: string): KeyRecord | undefined => latest().keys.get(id),
-    phase: () => latest().phase,
+    key: (id: string): ConsumerRecord | undefined => latest().consumers.get(id),
+    phase: () => latest().controlState,
     setOwned: (ids: string[]) => (owned = new Set(ids)),
     /** Publishes `count` events accepted `age` ms ago. */
     publish: (count = 1, age = 0) => {
@@ -330,7 +343,7 @@ describe('node simulation', () => {
     const beforeSteps = sim.steps.length;
     await sim.time.advance(2 * timings.minCycleInterval);
     // READ did not read the fence: the cycle went READ → SEARCH → DELIVER (loss).
-    const phases = sim.steps.slice(beforeSteps).map(({ state }) => state.phase);
+    const phases = sim.steps.slice(beforeSteps).map(({ state }) => state.controlState);
     expect(phases.slice(0, 4)).toEqual(['READ', 'SEARCH', 'DELIVER', 'COMMIT']);
     const order = sim.trace.filter((l) => !l.startsWith(`${N} `) && l.includes(C));
     expect(order.slice(0, 3)).toEqual([
@@ -446,8 +459,9 @@ describe('node simulation', () => {
     sim.es.fault = (_, api) => (api === 'bulk' ? 'reject' : undefined);
     await sim.stop();
     expect(sim.phase()).toBe('DONE');
-    expect(sim.steps[sim.steps.length - 1].event).toMatchObject({
-      unsaved: [{ id: C, position: 5 }],
+    expect(sim.steps[sim.steps.length - 1].event).toContainEqual({
+      type: 'unsavedAtShutdown',
+      candidate: expect.objectContaining({ id: C, position: 5 }),
     });
   });
 
@@ -459,7 +473,9 @@ describe('node simulation', () => {
     sim.publish(5);
     await sim.time.advance(timings.minCycleInterval);
     const signals = sim.steps.flatMap(({ event }) =>
-      'replays' in event ? event.replays ?? [] : []
+      Array.isArray(event)
+        ? event.flatMap((e) => (e.type === 'replayDetected' ? [e.replay] : []))
+        : []
     );
     expect(signals).toEqual([{ id: C, signal: 'ahead', position: 9 }]);
     await sim.stop();

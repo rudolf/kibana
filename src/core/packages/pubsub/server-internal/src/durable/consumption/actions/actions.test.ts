@@ -9,9 +9,9 @@
 
 import { errors } from '@elastic/elasticsearch';
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { loopActions } from './loop_actions';
-import { C, config, N, OWNED, record, scanAt } from './loop_test_helpers';
-import { WakeSignal } from './wake_signal';
+import { WakeSignal } from '../../wake_signal';
+import { C, config, N, OWNED, record, scanAt } from '../test_helpers';
+import { consumptionActions } from '.';
 
 const responseError = (statusCode: number, type: string) =>
   new errors.ResponseError(
@@ -30,9 +30,7 @@ const setup = () => {
     found: true,
     _source: { type: 'cursor', index_uuid: 'u1', seq_no: seqNo },
   });
-  client.mget.mockResolvedValue({
-    docs: [found(4)],
-  } as never);
+  client.mget.mockResolvedValue({ docs: [found(4)] } as never);
   client.fleet.msearch.mockResolvedValue({
     responses: [{ timed_out: false, _shards: { failed: 0 }, hits: { hits: [] } }],
   } as never);
@@ -41,7 +39,7 @@ const setup = () => {
     _source: { type: 'fence', seq_no: 2 },
   } as never);
   let now = 0;
-  const actions = loopActions({
+  const actions = consumptionActions({
     client,
     config,
     wake: new WakeSignal(),
@@ -53,17 +51,17 @@ const setup = () => {
     settled: () => new Set(),
     deliver: async () => ({ outcomes: [], duration: 0 }),
   });
-  const keys = new Map([
+  const consumers = new Map([
     [C, record({ scan: scanAt(9), dirty: 'handled' })],
     [N, record({ scan: scanAt(5) })],
   ]);
-  return { client, actions, keys };
+  return { client, actions, consumers };
 };
 
-describe('loopActions.read', () => {
+describe('consumptionActions.read', () => {
   it('samples the checkpoint first, then the events index UUID, then cursors (no fence read)', async () => {
-    const { client, actions, keys } = setup();
-    expect(await actions.read(keys)()).toMatchObject({
+    const { client, actions, consumers } = setup();
+    expect(await actions.read(consumers)()).toMatchObject({
       type: 'read',
       admitted: OWNED,
       reads: { checkpoint: 10, indexUuid: 'u1' },
@@ -75,81 +73,74 @@ describe('loopActions.read', () => {
     expect(client.get).not.toHaveBeenCalled();
   });
 
-  it('reports lost storage instead of failing when the events index is gone', async () => {
-    const { client, actions, keys } = setup();
+  it('reports storage_lost instead of retryable when the events index is gone', async () => {
+    const { client, actions, consumers } = setup();
     client.indices.getSettings.mockRejectedValue(responseError(404, 'index_not_found_exception'));
-    expect(await actions.read(keys)()).toMatchObject({
-      type: 'read',
-      storageLost: 'index ".kibana_pubsub_events" is missing',
+    expect(await actions.read(consumers)()).toMatchObject({
+      type: 'storage_lost',
+      reason: 'index ".kibana_pubsub_events" is missing',
     });
     client.fleet.globalCheckpoints.mockRejectedValue(
       responseError(404, 'index_not_found_exception')
     );
-    expect(await actions.read(keys)()).toMatchObject({
-      type: 'read',
-      storageLost: expect.any(String),
+    expect(await actions.read(consumers)()).toMatchObject({
+      type: 'storage_lost',
+      reason: expect.any(String),
     });
   });
 
-  it('reports lost storage when the events alias resolves to several indices', async () => {
-    const { client, actions, keys } = setup();
+  it('reports storage_lost when the events alias resolves to several indices', async () => {
+    const { client, actions, consumers } = setup();
     const entry = { settings: { 'index.uuid': 'u1', 'index.number_of_shards': '1' } };
     client.indices.getSettings.mockResolvedValue({ a: entry, b: entry } as never);
-    expect(await actions.read(keys)()).toMatchObject({
-      type: 'read',
-      storageLost: '".kibana_pubsub_events" must resolve to exactly one index, not to a, b',
+    expect(await actions.read(consumers)()).toMatchObject({
+      type: 'storage_lost',
+      reason: '".kibana_pubsub_events" must resolve to exactly one index, not to a, b',
     });
   });
 
-  it('reports lost storage when the state index is gone', async () => {
-    const { client, actions, keys } = setup();
+  it('reports storage_lost when the state index is gone', async () => {
+    const { client, actions, consumers } = setup();
     const error = { type: 'index_not_found_exception', reason: 'no such index' };
     client.mget.mockResolvedValue({ docs: [{ error }, { error }, { error }] } as never);
-    expect(await actions.read(keys)()).toMatchObject({
-      type: 'read',
-      storageLost: expect.stringMatching(/no such index/),
+    expect(await actions.read(consumers)()).toMatchObject({
+      type: 'storage_lost',
+      reason: expect.stringMatching(/no such index/),
     });
   });
 
-  it('fails, to be retried, when Elasticsearch is only unavailable', async () => {
-    const { client, actions, keys } = setup();
+  it('reports retryable when Elasticsearch is unavailable', async () => {
+    const { client, actions, consumers } = setup();
     client.fleet.globalCheckpoints.mockRejectedValue(responseError(503, 'unavailable'));
-    expect(await actions.read(keys)()).toMatchObject({ type: 'failed' });
+    expect(await actions.read(consumers)()).toMatchObject({ type: 'retryable' });
   });
-});
 
-describe('loopActions.read, node scope', () => {
-  it('reads cursors for cluster-scope keys only, without the fence', async () => {
-    const { client, actions, keys } = setup();
-    const result = await actions.read(keys)();
+  it('reads cursors for cluster-scope keys only, and skips mget when only node scope is readable', async () => {
+    const { client, actions, consumers } = setup();
+    const result = await actions.read(consumers)();
     expect(client.mget).toHaveBeenCalledWith({
       index: '.kibana_pubsub_state',
       ids: [`cursor:${C}`],
     });
     expect(result).toMatchObject({ reads: { cursors: new Map([[C, expect.anything()]]) } });
-  });
 
-  it('reads the checkpoint and events index UUID without calling mget when only node scope is readable', async () => {
-    const { client, actions } = setup();
-    const keys = new Map([[N, record({ scan: scanAt(5) })]]);
-    expect(await actions.read(keys)()).toMatchObject({
+    client.mget.mockClear();
+    const nodeOnly = new Map([[N, record({ scan: scanAt(5) })]]);
+    expect(await actions.read(nodeOnly)()).toMatchObject({
       reads: { checkpoint: 10, indexUuid: 'u1', cursors: new Map() },
     });
     expect(client.mget).not.toHaveBeenCalled();
   });
 });
 
-describe('loopActions.search', () => {
+describe('consumptionActions.search', () => {
+  const sampleReads = { checkpoint: 10, indexUuid: 'u1', cursors: new Map() };
+  const groups = [{ from: 4, keys: [{ id: C, topic: 'orders' }] }];
+
   it('searches, then reads the events index UUID and the fence after the search', async () => {
     const { client, actions } = setup();
-    const result = await actions.search({ checkpoint: 10, indexUuid: 'u1', cursors: new Map() }, [
-      { from: 4, keys: [{ id: C, topic: 'orders' }] },
-    ])();
-    expect(result).toMatchObject({
-      type: 'searched',
-      indexUuidAfter: 'u1',
-      retentionFence: 2,
-    });
+    const result = await actions.search(sampleReads, groups)();
+    expect(result).toMatchObject({ type: 'searched', retentionFence: 2 });
     expect(client.get).toHaveBeenCalledWith(
       { index: '.kibana_pubsub_state', id: 'fence:u1' },
       { ignore: [404] }
@@ -161,15 +152,34 @@ describe('loopActions.search', () => {
       client.fleet.msearch.mock.invocationCallOrder[0]
     );
   });
+
+  it('reports index_replaced when the events index UUID changed or disappeared after the search', async () => {
+    const { client, actions } = setup();
+    client.indices.getSettings.mockResolvedValue({
+      '.kibana_pubsub_events_001': {
+        settings: { 'index.uuid': 'u2', 'index.number_of_shards': '1' },
+      },
+    } as never);
+    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'index_replaced' });
+
+    client.indices.getSettings.mockRejectedValue(responseError(404, 'index_not_found_exception'));
+    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'index_replaced' });
+  });
+
+  it('reports retryable when msearch fails', async () => {
+    const { client, actions } = setup();
+    client.fleet.msearch.mockRejectedValue(responseError(503, 'unavailable'));
+    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'retryable' });
+  });
 });
 
-describe('loopActions.commit', () => {
-  it('submits the due candidates and resolves with each write and the time it took', async () => {
-    const { client, actions, keys } = setup();
+describe('consumptionActions.commit', () => {
+  it('submits due candidates and resolves with each write and duration', async () => {
+    const { client, actions, consumers } = setup();
     client.bulk.mockResolvedValue({
       items: [{ update: { status: 200, result: 'noop' } }],
     } as never);
-    expect(await actions.commit(keys, false)()).toMatchObject({
+    expect(await actions.commit(consumers, false)()).toMatchObject({
       type: 'committed',
       writes: [{ id: C, position: 9, outcome: 'noop' }],
       duration: 700,
@@ -179,7 +189,16 @@ describe('loopActions.commit', () => {
 
   it('writes nothing when nothing is due', async () => {
     const { client, actions } = setup();
-    expect(await actions.commit(new Map([[N, record()]]), false)()).toMatchObject({ writes: [] });
+    expect(await actions.commit(new Map([[N, record()]]), false)()).toMatchObject({
+      type: 'committed',
+      writes: [],
+    });
     expect(client.bulk).not.toHaveBeenCalled();
+  });
+
+  it('reports retryable when bulk fails', async () => {
+    const { client, actions, consumers } = setup();
+    client.bulk.mockRejectedValue(responseError(503, 'unavailable'));
+    expect(await actions.commit(consumers, false)()).toMatchObject({ type: 'retryable' });
   });
 });

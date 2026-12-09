@@ -15,10 +15,10 @@ import type {
   PubSubHistoryLostHandler,
   PubSubScope,
 } from '@kbn/core-pubsub-server';
-import { DRAIN_BUDGET, type TimingKnobs } from './constants';
-import type { StoredEvent } from './event_store';
-import { invokeWithTimeout } from './invoke';
-import type { Failure, Outcome, Work } from './loop_model';
+import { DRAIN_BUDGET, type TimingKnobs } from '../../constants';
+import type { StoredEvent } from '../../event_store';
+import { invokeWithTimeout } from '../../invoke';
+import type { Failure, Outcome, Work } from '../state';
 
 export type DeliveryHandler = (
   event: PubSubEvent<unknown>,
@@ -90,8 +90,9 @@ const deliverEvents = async (
   let handled: number | undefined;
   let attempt = first;
   const earned = (failure?: Failure): Outcome => {
-    if (handled === undefined)
+    if (handled === undefined) {
       return failure ? { type: 'failed', id, failure } : { type: 'none', id };
+    }
     return { type: 'handled', id, position: handled, drained: false, failure };
   };
   for (const stored of events) {
