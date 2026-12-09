@@ -45,7 +45,7 @@ import {
   type NodeDocVersion,
 } from './membership';
 import { pollDelay, repeat } from './repeat';
-import { startupAction, startupMachine, type StartPosition, type StartupState } from './startup';
+import { startupActions, startupMachine, type StartPosition, type StartupState } from './startup';
 import { WakeSignal } from './wake_signal';
 
 export type { DeliveryHandler } from './consumption';
@@ -116,7 +116,7 @@ export class DurableRuntime {
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
     const { client, serverless, subscriptions, clock, logger, timings } = this.options;
-    const action = startupAction({
+    const actions = startupActions({
       client,
       serverless,
       clusterKeys: subscriptions
@@ -126,7 +126,7 @@ export class DurableRuntime {
       sleep,
       storageGrace: timings.storageGrace,
     });
-    const machine = startupMachine(action, START_ATTEMPTS);
+    const machine = startupMachine(actions, START_ATTEMPTS);
     let state: StartupState = machine.initialState;
     await this.drive('startup', machine, (step) => {
       state = step.state;
@@ -142,8 +142,8 @@ export class DurableRuntime {
         );
       }
     });
-    // Still STARTING: Kibana is stopping, or the machine failed (logged by `drive`).
-    if (state.type !== 'ACTIVE') return false;
+    // Not ACTIVE: Kibana is stopping, or startup disabled/failed (logged by `drive`).
+    if (state.controlState !== 'ACTIVE') return false;
     this.startBackground(state.start);
     return true;
   }
@@ -184,7 +184,8 @@ export class DurableRuntime {
         // Each step's state is visible to `owns` at once: a view before its heartbeat is sent.
         this.membership = state;
         if (event.type === 'initial') return;
-        if (event.error) warn(event.type === 'view' ? 'membership read' : 'heartbeat')(event.error);
+        if (event.type === 'viewFailed') warn('membership read')(event.error);
+        if (event.type === 'heartbeatFailed') warn('heartbeat')(event.error);
         this.wake.wake();
       });
       const delay = () => timings.cleanupInterval;

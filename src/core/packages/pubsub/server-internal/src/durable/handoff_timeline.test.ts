@@ -56,8 +56,8 @@ const round = (
   at: number,
   docs: ViewDoc[]
 ): { seen: MembershipState; next: MembershipState } => {
-  const seen = membershipModel(config, state, { type: 'view', ok: true, at, wall: WALL, docs });
-  const beat = { type: 'heartbeat', ok: true, at, advertised: true } as const;
+  const seen = membershipModel(config, state, { type: 'view_read', at, wall: WALL, docs });
+  const beat = { type: 'heartbeat_acked', at, advertised: true } as const;
   return { seen: seen.state, next: membershipModel(config, seen.state, beat).state };
 };
 
