@@ -26,15 +26,21 @@ by a trace checker.
 
 ## Machines
 
-Three state-action machines, each a pure model plus actions, run by one driver
-(`DurableRuntime.drive`):
+Three state-action machines, each split into `state.ts` (one flat type per control state and named
+action outcomes), `next.ts` (`nextActionMap`), `model.ts` (one branch per control state), and
+actions, run by one driver (`DurableRuntime.drive`) and logged by one shared event handler
+(`log_events.ts`):
 
-- **startup** (`startup.ts`): `STARTING → ACTIVE | DISABLED`. Not in the specs, whose traces
-  start once a node is enrolled.
-- **membership** (`membership.ts`): `VIEW → HEARTBEAT →` wait one interval. Separate from
-  consumption because its cadence is the liveness assumption: it must not wait behind DELIVER.
-- **consumption** (`loop_model.ts`, `loop_rules.ts`, `loop_machine.ts`, `loop_actions.ts`,
-  `deliver.ts`): `WAIT → READ → SEARCH → DELIVER → COMMIT`, one loop for all keys of the node.
+- **startup** (`startup/`): `ENSURE_STORAGE → CREATE_CURSORS → ACTIVE | DISABLED`, retrying
+  transient failures via `retryLaterBounded` (`retry.ts`). Not in the specs, whose traces start
+  once a node is enrolled.
+- **membership** (`membership/`): `VIEW → HEARTBEAT →` wait one interval (`owns` in
+  `membership/owns.ts` stays a pure function of the state). Separate from consumption because its
+  cadence is the liveness assumption: it must not wait behind DELIVER.
+- **consumption** (`consumption/`: `state.ts`, `next.ts`, `model.ts`, `consumer.ts`, `actions/`):
+  `WAIT → READ → SEARCH → DELIVER → COMMIT` (and `FINAL_COMMIT → DONE` on shutdown), one loop for
+  all keys of the node, with every per-consumer transition in `consumerAfter` (`consumer.ts`) and
+  cycle retries via `retryLater` (`retry.ts`).
 
 Cleanup and the checkpoint long-poll are plain repeated functions (`cleanup.ts`, `repeat.ts`).
 
@@ -47,36 +53,36 @@ node without the background-tasks role writes only the events it publishes.
 
 | `DurableLog.tla` | Code |
 |---|---|
-| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `loopActions.read`: admission and settlement facts, then the checkpoint, the events index UUID, and the cluster-scope cursors (no fence read) |
-| `READFold` | `read` in `loop_machine.ts`, with `admitRead` and `validate` |
-| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `loopActions.search`: the pages, then the events index UUID and the retention fence (the single fence read) |
-| `SEARCHFold` | `searched`, with `planPages`: `F <= start` delivers the page; `F > start` reports history loss `start+1..F` and re-searches from `F` |
-| `DELIVERInvoke`, `DELIVERComplete`, `DELIVERFail` | `deliverEvents` in `deliver.ts`: outcome `handled` or `failed` |
-| `DELIVERReportStart`, `DELIVERReportDone` | `reportLost`: outcome `reportedLost` with its `recoveryTarget` |
-| `DELIVERFold` | `delivered`, with `fold` |
+| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `readAction` in `consumption/actions/read.ts`: admission and settlement facts, then the checkpoint, the events index UUID, and the cluster-scope cursors (no fence read) |
+| `READFold` | `READ` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'READ', ... })` in `consumption/consumer.ts` |
+| `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `searchAction` in `consumption/actions/search.ts`: the pages, then the events index UUID and the retention fence (the single fence read) |
+| `SEARCHFold` | `SEARCH` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'SEARCH', ... })`: `F <= start` delivers the page (`DELIVERING`) or advances scan; `F > start` reports history loss `start+1..F` (`LOSING`) and re-searches from `F` |
+| `DELIVERInvoke`, `DELIVERComplete`, `DELIVERFail` | `deliverEvents` in `consumption/actions/deliver.ts`: outcome `handled` or `failed` |
+| `DELIVERReportStart`, `DELIVERReportDone` | `reportLost` in `consumption/actions/deliver.ts`: outcome `reportedLost` with its `recoveryTarget` |
+| `DELIVERFold` | `DELIVER` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'DELIVER', ... })` |
 | `DELIVERRecover` | None: the recovery target is a commit candidate, due at the next COMMIT |
 | `DELIVERDiscard` | None (variant a) |
-| `MaySubmit` | Always true (variant a): `planCommit` does not look at ownership |
-| `COMMITSubmit`, `COMMITSkip` | `planCommit`, `loopActions.commit`, `submitPositions` |
+| `MaySubmit` | Always true (variant a): `planCommit` in `consumption/consumer.ts` does not look at ownership |
+| `COMMITSubmit`, `COMMITSkip` | `planCommit`, `commitAction`, `submitPositions` in `consumption/actions/commit.ts` |
 | `CursorApply` | The cursor script in `state_store.ts`: `updated` or `noop` per write |
-| `CursorAck`, `COMMITFold` | `acknowledge`, `committed` |
+| `CursorAck`, `COMMITFold` | `COMMIT` / `FINAL_COMMIT` branches in `consumption/model.ts`, with `consumerAfter(..., { after: 'COMMIT', ... })` |
 | `CleanIdentity` | `readEventsIndex` at the start of `runCleanup` |
 | `CleanCheckpoint`, `CleanSearch` | `expiredPage`, on the events index's concrete name |
 | `CleanRaise` | `raiseFence` |
 | `CleanRecheck` | `readEventsIndex` immediately before the bulk delete; a replacement between this re-check and the delete is the accepted §13 disaster case (`Alias` / `ReusedName` in the spec) |
 | `CleanDelete` | The conditional bulk delete on the fixed concrete index (`.kibana_pubsub_events_001`) |
-| `Replace`, `FailLoud` | `validate` stops a key whose cursor belongs to another events index UUID; `StorageLost` stops every key |
+| `Replace`, `FailLoud` | `consumerAfter` (`after: 'READ'`) stops a key whose cursor belongs to another events index UUID; `storage_lost` stops every key (`stopAllConsumers`) |
 
 | `Handoff.tla` (variant a) | Code |
 |---|---|
-| `ViewRead` | `membershipActions.viewRead`, folded by `membershipModel` in `VIEW` |
+| `ViewRead` | `membershipActions.viewRead` (`membership/actions.ts`), folded by `membershipModel` (`membership/model.ts`) in `VIEW` |
 | `Heartbeat` | `membershipActions.heartbeat`, folded in `HEARTBEAT`; sets `lastAckAt`, `joinAckAt` |
 | `JoinWait` | `timings.joinWait`, derived by `timingsFor` in `constants.ts` |
-| `Owner`, `Admitted` | `owns` in `membership.ts`; used by `admitRead` (READ) and `DeliverDeps.admitted` (Invoke) |
+| `Owner`, `Admitted` | `owns` in `membership/owns.ts`; used by `readableIds` / `consumerAfter` (READ) and `DeliverDeps.admitted` (Invoke) |
 | `Read`, `Invoke`, `Complete`, `Submit`, `Apply` | READ, `deliverEvents`, the `handled` outcome, COMMIT, the cursor script |
 | `A_MaySubmit` | Always true: what was earned is stored after admission ends |
 | `Hang` | A timed-out invocation: status `HUNG`, tracked by `settlements` in `invoke.ts`, withdrawn from the advertised keys after `hungGrace` |
-| `Stop`, `Leave` | `DurableRuntime.stop`: final COMMIT, the membership machine ends, then the conditional delete of the node doc |
+| `Stop`, `Leave` | `DurableRuntime.stop`: `FINAL_COMMIT → DONE`, the membership machine ends, then `leave` (`membership/actions.ts`) deletes the node doc conditionally |
 | `RoundFirst` | Not implemented (the model's `FALSE`): a stalled node may replay once |
 
 ## Timings
@@ -116,7 +122,7 @@ always stored, because the write is a maximum. A delay beyond `HANDOFF_SLACK` ca
 only when it coincides with the worst phase of a join.
 
 The join wait is right only while DELIVER and COMMIT are as short as it assumes. That is the
-one coupling between a timing and the code, and two tests hold it: `deliver.test.ts` runs the
+one coupling between a timing and the code, and two tests hold it: `consumption/actions/deliver.test.ts` runs the
 real DELIVER with the slowest handlers it allows and fails if the step outlasts what the join
 wait covers; `handoff_timeline.test.ts` checks the derived relations and plays a join at every
 phase offset between the two nodes' rounds.
