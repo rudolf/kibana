@@ -10,13 +10,17 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
-import { realClock, run, type StateActionMachine, type Step } from '@kbn/core-base-server-internal';
+import {
+  realClock,
+  run,
+  type InitialEvent,
+  type StateActionMachine,
+  type Step,
+} from '@kbn/core-base-server-internal';
 import {
   CLEANUP_KEY,
   durableKey,
   errorMessage,
-  SLOW_COMMIT_WARNING,
-  SLOW_DELIVER_WARNING,
   type Clock,
   type DurableTimings,
 } from './constants';
@@ -29,13 +33,13 @@ import {
   initialRecord,
   type ConsumerInfo,
   type Consumers,
-  type ConsumptionEvent,
   type DeliveryHandler,
   type KeySpec,
 } from './consumption';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
+import { createEventLogger, type StepEvent } from './log_events';
 import {
   initialMembership,
   leave,
@@ -78,8 +82,9 @@ const START_ATTEMPTS = 5;
 const { sleep } = realClock;
 
 /**
- * The durable pub/sub runtime of one node: the startup machine, then the membership machine, the
- * consumption machine, and plain repeats for cleanup and the long-poll.
+ * The durable pub/sub runtime of one node: wires the startup, membership, and consumption
+ * state-action machines (sharing one generic event→log handler) plus plain repeats for cleanup
+ * and the checkpoint long-poll.
  *
  * After startup, a node that runs no cluster-scope key and no cleanup (a UI node) writes
  * nothing but the events it publishes: node-scope positions are in memory.
@@ -87,14 +92,13 @@ const { sleep } = realClock;
 export class DurableRuntime {
   private readonly specs: ReadonlyMap<string, KeySpec>;
   private readonly infos: ReadonlyMap<string, ConsumerInfo>;
+  private readonly logEvent: (event: StepEvent) => void;
   /** Aborted at shutdown: no new invocations, waits end, handlers' signals abort. */
   private readonly stopping = new AbortController();
   /** Aborted at the end of the shutdown grace: running invocations are abandoned. */
   private readonly abandon = new AbortController();
   private readonly wake = new WakeSignal();
   private readonly settlements = settlements(() => this.wake.wake());
-  /** Overlap signals seen on this node (see `ReplaySignal`). */
-  private replays = 0;
   private membership = initialMembership;
   /** Version of this node's last acknowledged heartbeat. */
   private nodeDoc: NodeDocVersion | undefined;
@@ -103,7 +107,7 @@ export class DurableRuntime {
   private loop: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: DurableRuntimeOptions) {
-    const { backgroundTasks, subscriptions } = options;
+    const { backgroundTasks, subscriptions, logger } = options;
     const specs = subscriptions
       .filter(({ scope }) => scope === 'node' || backgroundTasks)
       .map((s): KeySpec => ({ ...s, key: durableKey(s.consumer, s.topic) }));
@@ -111,11 +115,12 @@ export class DurableRuntime {
     this.infos = new Map(
       specs.map(({ key, topic, scope }) => [key, { id: key, topic, cluster: scope === 'cluster' }])
     );
+    this.logEvent = createEventLogger(logger, this.specs);
   }
 
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
-    const { client, serverless, subscriptions, clock, logger, timings } = this.options;
+    const { client, serverless, subscriptions, clock, timings } = this.options;
     const actions = startupActions({
       client,
       serverless,
@@ -130,19 +135,7 @@ export class DurableRuntime {
     let state: StartupState = machine.initialState;
     await this.drive('startup', machine, (step) => {
       state = step.state;
-      const { event } = step;
-      if (event.type === 'retrying') {
-        logger.warn(
-          `Pubsub startup failed (attempt ${event.attempt}), retrying in ${event.delay}ms: ${event.error}`
-        );
-      }
-      if (event.type === 'disabled') {
-        logger.error(
-          `Pubsub startup failed: ${event.reason}. Durable pub/sub is disabled on this node.`
-        );
-      }
     });
-    // Not ACTIVE: Kibana is stopping, or startup disabled/failed (logged by `drive`).
     if (state.controlState !== 'ACTIVE') return false;
     this.startBackground(state.start);
     return true;
@@ -167,8 +160,6 @@ export class DurableRuntime {
     const { client, clock, timings, logger, backgroundTasks, kibanaUuid, kibanaVersion } =
       this.options;
     const signal = this.stopping.signal;
-    const warn = (what: string) => (error: unknown) =>
-      logger.warn(`Pubsub ${what} failed: ${errorMessage(error)}`);
     if (backgroundTasks) {
       const actions = membershipActions({
         client,
@@ -183,13 +174,14 @@ export class DurableRuntime {
       this.membershipRun = this.drive('membership', machine, ({ state, event }) => {
         // Each step's state is visible to `owns` at once: a view before its heartbeat is sent.
         this.membership = state;
-        if (event.type === 'initial') return;
-        if (event.type === 'viewFailed') warn('membership read')(event.error);
-        if (event.type === 'heartbeatFailed') warn('heartbeat')(event.error);
-        this.wake.wake();
+        if (event.type !== 'initial') this.wake.wake();
       });
-      const delay = () => timings.cleanupInterval;
-      void repeat(() => this.cleanup(), { delay, sleep, signal, onError: warn('cleanup') });
+      void repeat(() => this.cleanup(), {
+        delay: () => timings.cleanupInterval,
+        sleep,
+        signal,
+        onError: (error) => logger.warn(`Pubsub cleanup failed: ${errorMessage(error)}`),
+      });
     }
     if (this.specs.size === 0) return;
     this.pollCheckpoint();
@@ -261,83 +253,8 @@ export class DurableRuntime {
       consumptionMachine(actions, config, this.consumers),
       (step) => {
         this.consumers = step.state.consumers;
-        if (Array.isArray(step.event)) this.report(step.event);
       }
     );
-  }
-
-  private report(events: readonly ConsumptionEvent[]): void {
-    const { logger } = this.options;
-    const name = (id: string) => {
-      const spec = this.specs.get(id);
-      return `Pubsub consumer "${spec?.consumer}" (scope: ${spec?.scope}) on topic "${spec?.topic}"`;
-    };
-    for (const event of events) {
-      switch (event.type) {
-        case 'cycleFailed': {
-          const backoff = event.delay > 0 ? `, backing off ${event.delay}ms` : '';
-          logger.warn(`Pubsub cycle failed${backoff}: ${event.error}`);
-          break;
-        }
-        case 'consumerStopped':
-          logger.error(
-            `${name(event.id)} stopped: ${
-              event.reason
-            }. The pubsub indices were lost or replaced; ` +
-              'restore both or delete both and restart Kibana.'
-          );
-          break;
-        case 'consumerFailed': {
-          const { id, what, attempt, delay, error } = event.failure;
-          logger.warn(
-            `${name(id)} failed ${what} (attempt ${attempt}), retrying in ${delay}ms: ${error}`
-          );
-          break;
-        }
-        case 'consumerStuck':
-          logger.warn(`${name(event.id)} is not progressing.`);
-          break;
-        case 'replayDetected': {
-          const { id, signal, position } = event.replay;
-          this.replays += 1;
-          const how =
-            signal === 'noop'
-              ? `the position ${position} it stored was saved already`
-              : `the saved position moved to ${position} while this node ran it`;
-          logger.warn(
-            `${name(
-              id
-            )} overlapped with another node: ${how}. Events may have been handled twice ` +
-              `(overlaps on this node so far: ${this.replays}).`
-          );
-          break;
-        }
-        case 'committed':
-          if (event.duration > SLOW_COMMIT_WARNING) {
-            logger.warn(
-              `Pubsub took ${event.duration}ms to store positions; a handoff during such a ` +
-                'write can handle events twice.'
-            );
-          }
-          break;
-        case 'unsavedAtShutdown':
-          logger.error(
-            `${name(event.candidate.id)} could not store its position ${
-              event.candidate.position
-            } at shutdown; ` + 'the events after its saved position will be handled again.'
-          );
-          break;
-        case 'delivered':
-          logger.debug(`Pubsub DELIVER took ${event.duration}ms.`);
-          if (event.duration > SLOW_DELIVER_WARNING && event.slowest) {
-            logger.warn(
-              `Pubsub delivery took ${event.duration}ms, delaying other consumers on this node; ` +
-                `slowest: ${name(event.slowest)}. Handlers should be cheap side effects.`
-            );
-          }
-          break;
-      }
-    }
   }
 
   private async cleanup(): Promise<void> {
@@ -348,11 +265,11 @@ export class DurableRuntime {
     if (deleted > 0) logger.debug(`Pubsub cleanup deleted ${deleted} events (${stopped}).`);
   }
 
-  /** Runs a machine until it ends or the runtime stops; a failing step is logged, never silent. */
-  private async drive<S, R, E>(
+  /** Runs a machine until it ends or the runtime stops, logging each step's typed events. */
+  private async drive<S, R, E extends StepEvent>(
     name: string,
     machine: StateActionMachine<S, R, E>,
-    onStep: (step: Step<S, E | { type: 'initial' }>) => void
+    onStep: (step: Step<S, E | InitialEvent>) => void
   ): Promise<void> {
     const { clock, logger } = this.options;
     const driverClock = { now: () => clock.monotonic(), sleep };
@@ -362,6 +279,7 @@ export class DurableRuntime {
       for await (const step of run(machine, driverClock, signal)) {
         try {
           onStep(step);
+          this.logEvent(step.event);
         } catch (error) {
           logger.error(`Pubsub ${name} step failed: ${errorMessage(error)}`);
         }
