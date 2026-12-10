@@ -23,6 +23,23 @@ import {
 import { STEPS } from './successors';
 
 /**
+ * The step of `state`. Each step accepts only its own state and its action's result: this is
+ * the one cast of the dispatch.
+ */
+export const consumptionStep = (
+  state: NonTerminalState,
+  io: ConsumptionIO,
+  config: ConsumptionConfig
+): StepOf<StateName, ConsumptionOutcome> =>
+  (
+    STEPS[state.controlState] as unknown as (
+      state: NonTerminalState,
+      io: ConsumptionIO,
+      config: ConsumptionConfig
+    ) => StepOf<StateName, ConsumptionOutcome>
+  )(state, io, config);
+
+/**
  * The node's consumption machine (§14), run by Core's state-action driver: WAIT → READ → SEARCH
  * → DELIVER → COMMIT → WAIT, the phases of `DurableLog.tla`. Each control state's step (in
  * `steps/`) names its action and its transitions; `SUCCESSORS` is the graph. On shutdown the
@@ -33,16 +50,7 @@ export const consumptionMachine = (
   config: ConsumptionConfig,
   initialConsumers: Consumers
 ): StateActionMachine<ConsumptionState, ConsumptionResult, readonly ConsumptionEvent[]> => {
-  // Each step accepts only its own state and its action's result: the one cast of the dispatch.
-  const stepOf = (state: NonTerminalState) =>
-    (
-      STEPS[state.controlState] as unknown as (
-        state: NonTerminalState,
-        io: ConsumptionIO,
-        config: ConsumptionConfig
-      ) => StepOf<StateName, ConsumptionOutcome>
-    )(state, io, config);
-
+  const stepOf = (state: NonTerminalState) => consumptionStep(state, io, config);
   return {
     initialState: { controlState: 'READ', consumers: initialConsumers, errors: 0 },
     next: (state) => (state.controlState === 'DONE' ? null : stepOf(state).action),

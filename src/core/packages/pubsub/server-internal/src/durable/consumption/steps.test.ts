@@ -9,7 +9,7 @@
 
 import type { ConsumptionIO, ConsumptionOutcome, ConsumptionResult } from './io';
 import { assertInvariants } from './invariants';
-import { consumptionMachine } from './machine';
+import { consumptionMachine, consumptionStep } from './machine';
 import { planCommit } from './consumer';
 import type {
   ConsumerRecord,
@@ -17,11 +17,9 @@ import type {
   ConsumptionState,
   CursorWrite,
   NonTerminalState,
-  StateName,
-  StepOf,
   Work,
 } from './state';
-import { STEPS, SUCCESSORS } from './successors';
+import { SUCCESSORS } from './successors';
 import { C, config, event, N, NONE, OWNED, reads, record, scanAt, timings } from './test_helpers';
 
 const NOW = 100_000;
@@ -112,12 +110,7 @@ const step = (
   stopping = false,
   stepConfig: ConsumptionConfig = config
 ) => {
-  const stepOf = STEPS[state.controlState] as unknown as (
-    state: NonTerminalState,
-    io: ConsumptionIO,
-    config: ConsumptionConfig
-  ) => StepOf<StateName, ConsumptionOutcome>;
-  const next = stepOf(state, {} as ConsumptionIO, stepConfig).transition(
+  const next = consumptionStep(state, {} as ConsumptionIO, stepConfig).transition(
     result(outcome, stopping),
     NOW
   );
