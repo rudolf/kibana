@@ -136,7 +136,7 @@ node without the background-tasks role writes only the events it publishes.
 | `ViewRead` | `membershipIO.readView` (`membership_io.ts`), folded in the `VIEW` step (`membership.ts`) |
 | `Heartbeat` | `membershipIO.heartbeat`, folded in the `HEARTBEAT` step; sets `lastAckAt`, `joinAckAt` |
 | `JoinWait` | `timings.joinWait`, derived by `timingsFor` in `constants.ts` |
-| `Owner`, `Admitted` | `owns` in `membership.ts`; used by `readableIds` / `afterRead` (READ) and `DeliverDeps.admitted` (Invoke) |
+| `Owner`, `Admitted` | `owns` in `membership.ts`; `DurableRuntime.admitted` (node scope always, cluster scope and cleanup by `owns`), used by `readableIds` / `afterRead` (READ), `DeliverDeps.admitted` (Invoke) and cleanup |
 | `Read`, `Invoke`, `Complete`, `Submit`, `Apply` | READ, `deliverEvents`, the `handled` outcome, COMMIT, the cursor script |
 | `A_MaySubmit` | Always true: what was earned is stored after admission ends |
 | `Hang` | A timed-out invocation: status `HUNG`, tracked by `settlements` in `invoke.ts`, withdrawn from the advertised keys after `hungGrace` |
