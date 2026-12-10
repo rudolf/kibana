@@ -7,18 +7,24 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { run, take, virtualClock } from '@kbn/core-base-server-internal';
+import { run, take, virtualClock, type ActionResult } from '@kbn/core-base-server-internal';
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { DEFAULT_TIMINGS } from '../constants';
-import { membershipActions, type NodeDocVersion } from './actions';
-import { membershipMachine, membershipModel } from './model';
-import { owns, rendezvousScore } from './owns';
+import { DEFAULT_TIMINGS } from './constants';
 import {
+  assertMembershipInvariants,
   initialMembership,
+  membershipIO,
+  membershipMachine,
+  membershipStep,
+  owns,
+  rendezvousScore,
+  SUCCESSORS,
+  type MembershipIO,
   type MembershipResult,
   type MembershipState,
+  type NodeDocVersion,
   type ViewDoc,
-} from './state';
+} from './membership';
 
 const timings = DEFAULT_TIMINGS;
 const config = { kibanaUuid: 'me', timings };
@@ -26,20 +32,33 @@ const WALL = Date.parse('2026-01-01T00:00:00Z');
 const HB = timings.heartbeatInterval;
 const J = timings.joinWait;
 
+type Result = ActionResult<MembershipResult>;
+
 /** A round's two results: the view read, then the heartbeat (advertising keys unless 'bare'). */
-type Round = readonly [view: MembershipResult, heartbeat: MembershipResult];
+type Round = readonly [view: Result, heartbeat: Result];
 const round = (
   docs: readonly ViewDoc[] | 'fail' = [],
   heartbeat: 'ok' | 'bare' | 'fail' = 'ok',
   at = 0
 ): Round => [
   docs === 'fail'
-    ? { type: 'view_failed', error: '503' }
-    : { type: 'view_read', at, wall: WALL, docs },
+    ? { ok: false, error: new Error('503'), completedAt: at }
+    : { ok: true, value: { type: 'view_read', wall: WALL, docs }, completedAt: at },
   heartbeat === 'fail'
-    ? { type: 'heartbeat_failed', error: '429' }
-    : { type: 'heartbeat_acked', at, advertised: heartbeat === 'ok' },
+    ? { ok: false, error: new Error('429'), completedAt: at }
+    : {
+        ok: true,
+        value: { type: 'heartbeat_acked', advertised: heartbeat === 'ok' },
+        completedAt: at,
+      },
 ];
+
+/** In `state`, the action resulted in `result`: the transition, checked against the invariant. */
+const membershipModel = (state: MembershipState, result: Result) => {
+  const step = membershipStep(state, {} as MembershipIO, config).transition(result);
+  assertMembershipInvariants(step.state, state);
+  return step;
+};
 
 const peer = (
   id: string,
@@ -48,8 +67,7 @@ const peer = (
   lastSeen = '2026-01-01T00:00:00Z'
 ): ViewDoc => ({ id, seqNo, keys, lastSeen });
 
-const stamp = (result: MembershipResult, at: number): MembershipResult =>
-  result.type === 'view_read' || result.type === 'heartbeat_acked' ? { ...result, at } : result;
+const stamp = (result: Result, at: number): Result => ({ ...result, completedAt: at });
 
 /** Applies rounds (VIEW, then HEARTBEAT) at the given times. */
 const apply = (
@@ -58,11 +76,7 @@ const apply = (
 ): MembershipState =>
   rounds.reduce(
     (state, [at, [view, heartbeat]]) =>
-      membershipModel(
-        config,
-        membershipModel(config, state, stamp(view, at)).state,
-        stamp(heartbeat, at)
-      ).state,
+      membershipModel(membershipModel(state, stamp(view, at)).state, stamp(heartbeat, at)).state,
     from
   );
 
@@ -171,11 +185,26 @@ describe('owns', () => {
   });
 });
 
-describe('membershipModel', () => {
+describe('SUCCESSORS', () => {
+  it('is the membership graph', () => {
+    expect(SUCCESSORS).toMatchInlineSnapshot(`
+      Object {
+        "HEARTBEAT": Array [
+          "VIEW",
+        ],
+        "VIEW": Array [
+          "HEARTBEAT",
+        ],
+      }
+    `);
+  });
+});
+
+describe('membership steps', () => {
   const [viewOk, beatOk] = round();
 
   describe('in VIEW', () => {
-    it.each<[string, MembershipState, MembershipResult, Partial<MembershipState>, string, number]>([
+    it.each<[string, MembershipState, Result, Partial<MembershipState>, string, number]>([
       [
         'view_read → HEARTBEAT updating viewReadAt and peers',
         initialMembership,
@@ -193,9 +222,9 @@ describe('membershipModel', () => {
         0,
       ],
     ])('%s', (_, state, result, expectedState, expectedEvent, wait) => {
-      const step = membershipModel(config, state, result);
+      const step = membershipModel(state, result);
       expect(step.state).toMatchObject(expectedState);
-      expect(step.event.type).toBe(expectedEvent);
+      expect(step.event.map(({ type }) => type)).toEqual([expectedEvent]);
       expect(step.wait).toBe(wait);
     });
   });
@@ -203,7 +232,7 @@ describe('membershipModel', () => {
   describe('in HEARTBEAT', () => {
     const inHeartbeat: MembershipState = { ...initialMembership, controlState: 'HEARTBEAT' };
 
-    it.each<[string, MembershipState, MembershipResult, Partial<MembershipState>, string, number]>([
+    it.each<[string, MembershipState, Result, Partial<MembershipState>, string, number]>([
       [
         'heartbeat_acked (advertised) → VIEW, alive and joining',
         inHeartbeat,
@@ -229,9 +258,9 @@ describe('membershipModel', () => {
         HB,
       ],
     ])('%s', (_, state, result, expectedState, expectedEvent, wait) => {
-      const step = membershipModel(config, state, result);
+      const step = membershipModel(state, result);
       expect(step.state).toMatchObject(expectedState);
-      expect(step.event.type).toBe(expectedEvent);
+      expect(step.event.map(({ type }) => type)).toEqual([expectedEvent]);
       expect(step.wait).toBe(wait);
     });
   });
@@ -245,16 +274,9 @@ describe('membershipModel', () => {
     ]);
     expect(owns(owner, k, [k], J + HB, config)).toBe(true);
     const [view] = round([peer('peer', 1, [k])], 'ok', J + HB);
-    const seen = membershipModel(config, owner, view).state;
+    const seen = membershipModel(owner, view).state;
     expect(seen.controlState).toBe('HEARTBEAT');
     expect(owns(seen, k, [k], J + HB, config)).toBe(false);
-  });
-
-  it.each<[MembershipState, MembershipResult]>([
-    [initialMembership, beatOk],
-    [{ ...initialMembership, controlState: 'HEARTBEAT' }, viewOk],
-  ])('rejects a result the controlState cannot produce (%#)', (state, result) => {
-    expect(() => membershipModel(config, state, result)).toThrow(/unexpected/);
   });
 
   it('re-joins after regaining liveness: the join wait starts again', () => {
@@ -284,20 +306,20 @@ describe('membershipModel', () => {
 });
 
 describe('membershipMachine', () => {
-  it('reads the view, heartbeats at once, then waits one interval; a throwing action is a failed step', async () => {
+  it('reads the view, heartbeats at once, then waits one interval; a rejected action is a failed step', async () => {
     const clock = virtualClock();
     const calls: string[] = [];
     let beats = 0;
     const machine = membershipMachine(
       {
-        viewRead: async () => {
+        readView: async () => {
           calls.push(`view@${clock.now()}`);
-          return { type: 'view_read', at: clock.now(), wall: WALL, docs: [] };
+          return { type: 'view_read', wall: WALL, docs: [] };
         },
-        heartbeat: (hasView) => async () => {
+        heartbeat: async (hasView) => {
           calls.push(`beat(${hasView})@${clock.now()}`);
           if (++beats === 2) throw new Error('boom');
-          return { type: 'heartbeat_acked', at: clock.now(), advertised: hasView };
+          return { type: 'heartbeat_acked', advertised: hasView };
         },
       },
       config
@@ -320,7 +342,7 @@ describe('membershipMachine', () => {
       'HEARTBEAT',
       'VIEW',
     ]);
-    expect(steps[4].event).toEqual({ type: 'heartbeatFailed', error: 'boom' });
+    expect(steps[4].event).toEqual([{ type: 'heartbeatFailed', error: 'boom' }]);
     expect(steps.map(({ state }) => state.lastAckAt)).toEqual([
       undefined,
       undefined,
@@ -337,11 +359,11 @@ describe('membershipMachine', () => {
     const heartbeat = jest.fn();
     const machine = membershipMachine(
       {
-        viewRead: async () => {
+        readView: async () => {
           stop.abort();
-          return { type: 'view_read', at: 0, wall: WALL, docs: [] };
+          return { type: 'view_read', wall: WALL, docs: [] };
         },
-        heartbeat: () => heartbeat,
+        heartbeat,
       },
       config
     );
@@ -350,7 +372,7 @@ describe('membershipMachine', () => {
   });
 });
 
-describe('membershipActions', () => {
+describe('membershipIO', () => {
   const view = (overrides: object = {}) => ({
     took: 1,
     timed_out: false,
@@ -362,18 +384,16 @@ describe('membershipActions', () => {
     const client = elasticsearchClientMock.createElasticsearchClient();
     client.search.mockResolvedValue(response as never);
     client.index.mockResolvedValue({ _seq_no: 3, _primary_term: 1 } as never);
-    let now = 0;
     const acks: Array<NodeDocVersion | undefined> = [];
-    const actions = membershipActions({
+    const io = membershipIO({
       client,
       kibanaUuid: 'me',
       kibanaVersion: '9.7.0',
       advertised: () => ['__cleanup', 'k'],
-      now: () => (now += 10),
       wall: () => WALL,
       onAck: (version) => acks.push(version),
     });
-    return { client, actions, acks };
+    return { client, io, acks };
   };
   const keysSent = (client: ReturnType<typeof setup>['client']) =>
     (client.index.mock.calls[0][0] as { document: { keys: string[] } }).document.keys;
@@ -382,32 +402,22 @@ describe('membershipActions', () => {
     ['timed out', view({ timed_out: true })],
     ['with a failed shard', view({ _shards: { total: 1, successful: 0, failed: 1, skipped: 0 } })],
     ['truncated', view({ hits: { total: { value: 1, relation: 'eq' }, hits: [] } })],
-  ])('treats a view read %s as view_failed', async (_, response) => {
-    const { actions } = setup(response);
-    expect(await actions.viewRead()).toEqual({
-      type: 'view_failed',
-      error: 'incomplete membership view',
-    });
+  ])('fails a view read %s', async (_, response) => {
+    const { io } = setup(response);
+    await expect(io.readView()).rejects.toThrow('incomplete membership view');
   });
 
-  it('stamps the view at its own boundary', async () => {
-    const { actions } = setup(view());
-    expect(await actions.viewRead()).toMatchObject({ type: 'view_read', at: 10, docs: [] });
+  it('reads the view with the wall time it was read at', async () => {
+    const { io } = setup(view());
+    expect(await io.readView()).toEqual({ type: 'view_read', wall: WALL, docs: [] });
   });
 
   it('advertises nothing before a first view, its keys after; reports each acknowledged version', async () => {
-    const { client, actions, acks } = setup(view());
-    expect(await actions.heartbeat(false)()).toEqual({
-      type: 'heartbeat_acked',
-      at: 10,
-      advertised: false,
-    });
+    const { client, io, acks } = setup(view());
+    expect(await io.heartbeat(false)).toEqual({ type: 'heartbeat_acked', advertised: false });
     expect(keysSent(client)).toEqual([]);
     client.index.mockClear();
-    expect(await actions.heartbeat(true)()).toMatchObject({
-      type: 'heartbeat_acked',
-      advertised: true,
-    });
+    expect(await io.heartbeat(true)).toEqual({ type: 'heartbeat_acked', advertised: true });
     expect(keysSent(client)).toEqual(['__cleanup', 'k']);
     expect(acks).toEqual([
       { seqNo: 3, primaryTerm: 1 },
@@ -416,20 +426,20 @@ describe('membershipActions', () => {
   });
 
   it('aborts a view read with the machine, but never a heartbeat already sent', async () => {
-    const { client, actions, acks } = setup(view());
+    const { client, io, acks } = setup(view());
     const stop = new AbortController();
-    await actions.viewRead(stop.signal);
+    await io.readView(stop.signal);
     expect(client.search.mock.calls[0][1]).toEqual({ signal: stop.signal });
     stop.abort();
-    expect(await actions.heartbeat(true)(stop.signal)).toMatchObject({ type: 'heartbeat_acked' });
+    expect(await io.heartbeat(true)).toMatchObject({ type: 'heartbeat_acked' });
     expect(client.index.mock.calls[0]).toHaveLength(1);
     expect(acks).toEqual([{ seqNo: 3, primaryTerm: 1 }]);
   });
 
-  it('reports heartbeat_failed without an ack', async () => {
-    const { client, actions, acks } = setup(view());
+  it('fails a heartbeat without an ack', async () => {
+    const { client, io, acks } = setup(view());
     client.index.mockRejectedValue(new Error('429'));
-    expect(await actions.heartbeat(true)()).toEqual({ type: 'heartbeat_failed', error: '429' });
+    await expect(io.heartbeat(true)).rejects.toThrow('429');
     expect(acks).toEqual([]);
   });
 });

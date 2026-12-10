@@ -9,15 +9,14 @@
 
 import { loggerMock } from '@kbn/logging-mocks';
 import { SLOW_COMMIT_WARNING, SLOW_DELIVER_WARNING } from './constants';
-import { createEventLogger, type StepEvent } from './log_events';
+import { createEventLogger, type DurableEvent } from './log_events';
 
 const specs = new Map([
   ['p.c:orders', { consumer: 'p.c', scope: 'cluster' as const, topic: 'orders' }],
 ]);
 
 describe('createEventLogger', () => {
-  it.each<[string, StepEvent, 'debug' | 'warn' | 'error' | null, RegExp | undefined]>([
-    ['initial is silent', { type: 'initial' }, null, undefined],
+  it.each<[string, DurableEvent, 'debug' | 'warn' | 'error' | null, RegExp | undefined]>([
     ['startup storageReady is silent', { type: 'storageReady', indexUuid: 'u1' }, null, undefined],
     ['startup active is silent', { type: 'active' }, null, undefined],
     [
@@ -48,79 +47,75 @@ describe('createEventLogger', () => {
     ],
     [
       'consumption cycleFailed with delay warns',
-      [{ type: 'cycleFailed', error: '503', delay: 500 }],
+      { type: 'cycleFailed', error: '503', delay: 500 },
       'warn',
       /cycle failed, backing off 500ms: 503/,
     ],
     [
       'consumption consumerStopped errors',
-      [{ type: 'consumerStopped', id: 'p.c:orders', reason: 'missing' }],
+      { type: 'consumerStopped', id: 'p.c:orders', reason: 'missing' },
       'error',
       /Pubsub consumer "p.c" \(scope: cluster\) on topic "orders" stopped: missing/,
     ],
     [
       'consumption consumerFailed warns',
-      [
-        {
-          type: 'consumerFailed',
-          failure: {
-            id: 'p.c:orders',
-            what: 'handling event "e1"',
-            error: 'boom',
-            timedOut: false,
-            attempt: 1,
-            delay: 2500,
-          },
+      {
+        type: 'consumerFailed',
+        failure: {
+          id: 'p.c:orders',
+          what: 'handling event "e1"',
+          error: 'boom',
+          timedOut: false,
+          attempt: 1,
+          delay: 2500,
         },
-      ],
+      },
       'warn',
       /failed handling event "e1" \(attempt 1\), retrying in 2500ms: boom/,
     ],
     [
       'consumption consumerStuck warns',
-      [{ type: 'consumerStuck', id: 'p.c:orders' }],
+      { type: 'consumerStuck', id: 'p.c:orders' },
       'warn',
       /is not progressing/,
     ],
     [
       'consumption fast committed is silent',
-      [{ type: 'committed', duration: SLOW_COMMIT_WARNING }],
+      { type: 'committed', duration: SLOW_COMMIT_WARNING },
       null,
       undefined,
     ],
     [
       'consumption slow committed warns',
-      [{ type: 'committed', duration: SLOW_COMMIT_WARNING + 1 }],
+      { type: 'committed', duration: SLOW_COMMIT_WARNING + 1 },
       'warn',
       /took .* to store positions/,
     ],
     [
       'consumption unsavedAtShutdown errors',
-      [
-        {
-          type: 'unsavedAtShutdown',
-          candidate: { id: 'p.c:orders', indexUuid: 'u1', position: 9 },
-        },
-      ],
+      {
+        type: 'unsavedAtShutdown',
+        candidate: { id: 'p.c:orders', indexUuid: 'u1', position: 9 },
+      },
       'error',
       /could not store its position 9 at shutdown/,
     ],
     [
       'consumption fast delivered logs debug',
-      [{ type: 'delivered', duration: 10, slowest: 'p.c:orders' }],
+      { type: 'delivered', duration: 10, slowest: 'p.c:orders' },
       'debug',
       /DELIVER took 10ms/,
     ],
     [
       'consumption slow delivered warns with slowest consumer',
-      [{ type: 'delivered', duration: SLOW_DELIVER_WARNING + 1, slowest: 'p.c:orders' }],
+      { type: 'delivered', duration: SLOW_DELIVER_WARNING + 1, slowest: 'p.c:orders' },
       'warn',
       /slowest: Pubsub consumer "p.c"/,
     ],
   ])('%s', (_, event, level, pattern) => {
     const logger = loggerMock.create();
-    const logEvent = createEventLogger(logger, specs);
-    logEvent(event);
+    const logEvents = createEventLogger(logger, specs);
+    logEvents([event]);
     if (level === null || pattern === undefined) {
       expect(logger.debug).not.toHaveBeenCalled();
       expect(logger.warn).not.toHaveBeenCalled();
@@ -132,8 +127,8 @@ describe('createEventLogger', () => {
 
   it('counts replay overlaps across events on this node', () => {
     const logger = loggerMock.create();
-    const logEvent = createEventLogger(logger, specs);
-    logEvent([
+    const logEvents = createEventLogger(logger, specs);
+    logEvents([
       { type: 'replayDetected', replay: { id: 'p.c:orders', signal: 'noop', position: 5 } },
       { type: 'replayDetected', replay: { id: 'p.c:orders', signal: 'ahead', position: 9 } },
     ]);

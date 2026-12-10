@@ -7,7 +7,6 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { InitialEvent } from '@kbn/core-base-server-internal';
 import type { Logger } from '@kbn/logging';
 import { SLOW_COMMIT_WARNING, SLOW_DELIVER_WARNING } from './constants';
 import type { KeySpec } from './consumption/actions/deliver';
@@ -16,11 +15,8 @@ import type { MembershipEvent } from './membership';
 import type { StartupEvent } from './startup';
 
 export type DurableEvent = StartupEvent | MembershipEvent | ConsumptionEvent;
-export type StepEvent = DurableEvent | readonly DurableEvent[] | InitialEvent;
 
 export type ConsumerLabelSpec = Pick<KeySpec, 'consumer' | 'scope' | 'topic'>;
-
-const isEventList = (event: StepEvent): event is readonly DurableEvent[] => Array.isArray(event);
 
 /**
  * Single event→log handler shared by startup, membership and consumption machines.
@@ -29,7 +25,7 @@ const isEventList = (event: StepEvent): event is readonly DurableEvent[] => Arra
 export const createEventLogger = (
   logger: Logger,
   specs: ReadonlyMap<string, ConsumerLabelSpec>
-): ((event: StepEvent) => void) => {
+): ((events: readonly DurableEvent[]) => void) => {
   let replays = 0;
 
   const consumerName = (id: string): string => {
@@ -37,9 +33,8 @@ export const createEventLogger = (
     return `Pubsub consumer "${spec?.consumer}" (scope: ${spec?.scope}) on topic "${spec?.topic}"`;
   };
 
-  const logOne = (event: DurableEvent | InitialEvent): void => {
+  const logOne = (event: DurableEvent): void => {
     switch (event.type) {
-      case 'initial':
       case 'storageReady':
       case 'active':
       case 'viewRead':
@@ -135,11 +130,5 @@ export const createEventLogger = (
     }
   };
 
-  return (event: StepEvent): void => {
-    if (isEventList(event)) {
-      for (const item of event) logOne(item);
-    } else {
-      logOne(event);
-    }
-  };
+  return (events) => events.forEach(logOne);
 };

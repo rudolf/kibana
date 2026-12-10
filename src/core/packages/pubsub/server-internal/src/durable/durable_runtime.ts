@@ -10,13 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
-import {
-  realClock,
-  run,
-  type InitialEvent,
-  type StateActionMachine,
-  type Step,
-} from '@kbn/core-base-server-internal';
+import { realClock, run, type StateActionMachine, type Step } from '@kbn/core-base-server-internal';
 import {
   CLEANUP_KEY,
   durableKey,
@@ -38,17 +32,17 @@ import type { ConsumerInfo, Consumers } from './consumption/state';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
-import { createEventLogger, type StepEvent } from './log_events';
+import { createEventLogger, type DurableEvent } from './log_events';
 import {
   initialMembership,
   leave,
-  membershipActions,
+  membershipIO,
   membershipMachine,
   owns,
   type NodeDocVersion,
 } from './membership';
 import { pollDelay, repeat } from './repeat';
-import { startupActions, startupMachine, type StartPosition, type StartupState } from './startup';
+import { startupIO, startupMachine, type StartPosition, type StartupState } from './startup';
 import { WakeSignal } from './wake_signal';
 
 export type { DeliveryHandler } from './consumption/actions/deliver';
@@ -91,7 +85,7 @@ const { sleep } = realClock;
 export class DurableRuntime {
   private readonly specs: ReadonlyMap<string, KeySpec>;
   private readonly infos: ReadonlyMap<string, ConsumerInfo>;
-  private readonly logEvent: (event: StepEvent) => void;
+  private readonly logEvents: (events: readonly DurableEvent[]) => void;
   /** Aborted at shutdown: no new invocations, waits end, handlers' signals abort. */
   private readonly stopping = new AbortController();
   /** Aborted at the end of the shutdown grace: running invocations are abandoned. */
@@ -114,13 +108,13 @@ export class DurableRuntime {
     this.infos = new Map(
       specs.map(({ key, topic, scope }) => [key, { id: key, topic, cluster: scope === 'cluster' }])
     );
-    this.logEvent = createEventLogger(logger, this.specs);
+    this.logEvents = createEventLogger(logger, this.specs);
   }
 
   /** Startup (§3). Resolves `false` if durable could not start; this node then rejects durable publishes. */
   public async start(): Promise<boolean> {
     const { client, serverless, subscriptions, clock, timings } = this.options;
-    const actions = startupActions({
+    const io = startupIO({
       client,
       serverless,
       clusterKeys: subscriptions
@@ -130,9 +124,9 @@ export class DurableRuntime {
       sleep,
       storageGrace: timings.storageGrace,
     });
-    const machine = startupMachine(actions, START_ATTEMPTS);
+    const machine = startupMachine(io, START_ATTEMPTS);
     let state: StartupState = machine.initialState;
-    await this.drive('startup', machine, (step) => {
+    await this.drive('startup', machine, this.stopping.signal, (step) => {
       state = step.state;
     });
     if (state.controlState !== 'ACTIVE') return false;
@@ -160,20 +154,19 @@ export class DurableRuntime {
       this.options;
     const signal = this.stopping.signal;
     if (backgroundTasks) {
-      const actions = membershipActions({
+      const io = membershipIO({
         client,
         kibanaUuid,
         kibanaVersion,
         advertised: () => this.advertisedKeys(),
-        now: () => clock.monotonic(),
         wall: () => clock.wall(),
         onAck: (version) => (this.nodeDoc = version),
       });
-      const machine = membershipMachine(actions, { kibanaUuid, timings });
-      this.membershipRun = this.drive('membership', machine, ({ state, event }) => {
+      const machine = membershipMachine(io, { kibanaUuid, timings });
+      this.membershipRun = this.drive('membership', machine, signal, ({ state }) => {
         // Each step's state is visible to `owns` at once: a view before its heartbeat is sent.
         this.membership = state;
-        if (event.type !== 'initial') this.wake.wake();
+        this.wake.wake();
       });
       void repeat(() => this.cleanup(), {
         delay: () => timings.cleanupInterval,
@@ -247,9 +240,11 @@ export class DurableRuntime {
         initialRecord(at, cluster ? undefined : { indexUuid, position: checkpoint }),
       ])
     );
+    // The consumption machine ends itself (DONE) so it can accept completions during the grace.
     this.loop = this.drive(
       'consumption',
       consumptionMachine(io, config, this.consumers),
+      undefined,
       (step) => {
         this.consumers = step.state.consumers;
       }
@@ -264,21 +259,23 @@ export class DurableRuntime {
     if (deleted > 0) logger.debug(`Pubsub cleanup deleted ${deleted} events (${stopped}).`);
   }
 
-  /** Runs a machine until it ends or the runtime stops, logging each step's typed events. */
-  private async drive<S, R, E extends StepEvent>(
+  /** Runs a machine until it ends or `signal` aborts, logging each step's typed events. */
+  private async drive<S, R, E extends DurableEvent>(
     name: string,
-    machine: StateActionMachine<S, R, E>,
-    onStep: (step: Step<S, E | InitialEvent>) => void
+    machine: StateActionMachine<S, R, readonly E[]>,
+    signal: AbortSignal | undefined,
+    onStep: (step: Step<S, readonly E[]>) => void
   ): Promise<void> {
     const { clock, logger } = this.options;
     const driverClock = { now: () => clock.monotonic(), sleep };
-    // The consumption machine ends itself (DONE) so it can accept completions during the grace.
-    const signal = name === 'consumption' ? undefined : this.stopping.signal;
     try {
       for await (const step of run(machine, driverClock, signal)) {
+        // The initial step only reports the initial state.
+        if (!Array.isArray(step.event)) continue;
+        const { state, event, wait } = step;
         try {
-          onStep(step);
-          this.logEvent(step.event);
+          onStep({ state, event, wait });
+          this.logEvents(event);
         } catch (error) {
           logger.error(`Pubsub ${name} step failed: ${errorMessage(error)}`);
         }

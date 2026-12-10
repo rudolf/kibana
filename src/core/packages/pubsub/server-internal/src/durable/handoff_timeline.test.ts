@@ -25,10 +25,11 @@ import {
 import { deliverLimits } from './consumption/actions/deliver';
 import {
   initialMembership,
-  membershipModel,
+  membershipStep,
   owns,
   rendezvousScore,
   type MembershipConfig,
+  type MembershipIO,
   type MembershipState,
   type ViewDoc,
 } from './membership';
@@ -56,9 +57,20 @@ const round = (
   at: number,
   docs: ViewDoc[]
 ): { seen: MembershipState; next: MembershipState } => {
-  const seen = membershipModel(config, state, { type: 'view_read', at, wall: WALL, docs });
-  const beat = { type: 'heartbeat_acked', at, advertised: true } as const;
-  return { seen: seen.state, next: membershipModel(config, seen.state, beat).state };
+  const io = {} as MembershipIO;
+  const view = { type: 'view_read', wall: WALL, docs } as const;
+  const seen = membershipStep(state, io, config).transition({
+    ok: true,
+    value: view,
+    completedAt: at,
+  });
+  const beat = { type: 'heartbeat_acked', advertised: true } as const;
+  const next = membershipStep(seen.state, io, config).transition({
+    ok: true,
+    value: beat,
+    completedAt: at,
+  });
+  return { seen: seen.state, next: next.state };
 };
 
 /** What really happens in a handoff, as opposed to what the timings budget for. */
