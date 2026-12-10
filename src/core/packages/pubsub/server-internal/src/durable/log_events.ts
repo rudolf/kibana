@@ -88,17 +88,12 @@ export const createEventLogger = (
         logger.warn(`${consumerName(event.id)} is not progressing.`);
         return;
       case 'replayDetected': {
-        const { id, signal, position } = event.replay;
+        const { id, position } = event;
         replays += 1;
         // Another node ran the key too: its events up to `position` may have been handled twice.
-        const how =
-          signal === 'noop'
-            ? `the position ${position} it stored was saved already`
-            : `the saved position moved to ${position} while this node ran it`;
         logger.warn(
-          `${consumerName(
-            id
-          )} overlapped with another node: ${how}. Events may have been handled twice ` +
+          `${consumerName(id)} overlapped with another node: the position ${position} it ` +
+            'stored was saved already. Events may have been handled twice ' +
             `(overlaps on this node so far: ${replays}).`
         );
         return;

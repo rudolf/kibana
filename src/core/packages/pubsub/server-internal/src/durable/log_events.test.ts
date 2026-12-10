@@ -129,8 +129,8 @@ describe('createEventLogger', () => {
     const logger = loggerMock.create();
     const logEvents = createEventLogger(logger, specs);
     logEvents([
-      { type: 'replayDetected', replay: { id: 'p.c:orders', signal: 'noop', position: 5 } },
-      { type: 'replayDetected', replay: { id: 'p.c:orders', signal: 'ahead', position: 9 } },
+      { type: 'replayDetected', id: 'p.c:orders', position: 5 },
+      { type: 'replayDetected', id: 'p.c:orders', position: 9 },
     ]);
     expect(logger.warn).toHaveBeenNthCalledWith(
       1,
@@ -138,7 +138,7 @@ describe('createEventLogger', () => {
     );
     expect(logger.warn).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/saved position moved to 9 while this node ran it.*so far: 2\)/)
+      expect.stringMatching(/position 9 it stored was saved already.*so far: 2\)/)
     );
   });
 });

@@ -67,8 +67,6 @@ export interface ConsumerRecord {
    * that only moved over other topics is not dirty and is stored lazily.
    */
   readonly dirty?: 'handled' | 'reportedLost';
-  /** Cluster scope: this node was admitted for the key at its last READ. */
-  readonly admittedAtRead: boolean;
   /** Consecutive failures at the head. */
   readonly attempts: number;
   readonly lastProgressAt: number;
@@ -236,17 +234,6 @@ export interface ConsumerFailure extends Failure {
   readonly delay: number;
 }
 
-/** A sign that another node ran the key too: counted and logged, never acted on. */
-export interface ReplaySignal {
-  readonly id: string;
-  /**
-   * `noop`: the position of what this node handled or reported lost was saved already.
-   * `ahead`: READ found the saved position above this node's scan for a key it kept.
-   */
-  readonly signal: 'noop' | 'ahead';
-  readonly position: number;
-}
-
 export type ConsumptionEvent =
   | { readonly type: 'cycleFailed'; readonly error: string; readonly delay: number }
   | { readonly type: 'consumerStopped'; readonly id: string; readonly reason: string }
@@ -254,5 +241,9 @@ export type ConsumptionEvent =
   | { readonly type: 'consumerStuck'; readonly id: string }
   | { readonly type: 'delivered'; readonly duration: number; readonly slowest?: string }
   | { readonly type: 'committed'; readonly duration: number }
-  | { readonly type: 'replayDetected'; readonly replay: ReplaySignal }
+  /**
+   * A sign that another node ran the key too, counted and logged, never acted on: the position
+   * of what this node handled or reported lost was saved already.
+   */
+  | { readonly type: 'replayDetected'; readonly id: string; readonly position: number }
   | { readonly type: 'unsavedAtShutdown'; readonly candidate: CommitCandidate };

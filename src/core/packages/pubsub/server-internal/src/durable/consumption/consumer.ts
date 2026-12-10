@@ -90,7 +90,6 @@ export const initialRecord = (now: number, scan?: ConsumerRecord['scan']): Consu
   scan,
   knownSavedPosition: -1,
   knownSavedAt: now,
-  admittedAtRead: false,
   attempts: 0,
   lastProgressAt: now,
   status: { type: 'READY' },
@@ -186,9 +185,8 @@ export const afterRead = (
   timings: DurableTimings
 ): ConsumerStep => {
   const events: ConsumptionEvent[] = [];
-  // Bookkeeping, whatever the status: admission at this READ, and the stuck warning.
-  const kept = info.cluster && before.admittedAtRead && admitted;
-  let record: ConsumerRecord = { ...before, admittedAtRead: info.cluster && admitted };
+  // Bookkeeping, whatever the status: the stuck warning.
+  let record = before;
   if (isStuck(record, now, timings)) {
     events.push({ type: 'consumerStuck', id: info.id });
     record = { ...record, warnedAt: now };
@@ -218,11 +216,6 @@ export const afterRead = (
   }
 
   const { scan } = record;
-  // Another node saved past what this node handled or scanned, for a key it kept.
-  if (kept && scan?.indexUuid === reads.indexUuid && cursor.seq_no > scan.position) {
-    const replay = { id: info.id, signal: 'ahead', position: cursor.seq_no } as const;
-    events.push({ type: 'replayDetected', replay });
-  }
   const read = info.cluster
     ? { ...record, knownSavedPosition: Math.max(record.knownSavedPosition, cursor.seq_no) }
     : record;
@@ -364,8 +357,7 @@ export const afterCommit = (
   // What this node handled or reported lost was saved already: another node did it too. A
   // position that was only scanned says nothing: any node may have stored it.
   if (write.outcome === 'noop' && before.dirty && info.cluster) {
-    const replay = { id: info.id, signal: 'noop', position: write.position } as const;
-    return { record, events: [{ type: 'replayDetected', replay }] };
+    return { record, events: [{ type: 'replayDetected', id: info.id, position: write.position }] };
   }
   return { record };
 };

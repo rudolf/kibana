@@ -207,7 +207,7 @@ describe("one consumer's lifecycle", () => {
         cluster,
         record({ status: { type: 'BACKOFF', until: NOW + 1 } }),
         readInput(),
-        { status: { type: 'BACKOFF', until: NOW + 1 }, admittedAtRead: true },
+        { status: { type: 'BACKOFF', until: NOW + 1 } },
         { behind: undefined, events: [] },
       ],
       [
@@ -245,9 +245,9 @@ describe("one consumer's lifecycle", () => {
       [
         'not admitted (cluster scope) → unchanged, keeps earned scan and dirty',
         cluster,
-        record({ scan: scanAt(9), dirty: 'handled', admittedAtRead: true }),
+        record({ scan: scanAt(9), dirty: 'handled' }),
         readInput({ admitted: false }),
-        { scan: scanAt(9), dirty: 'handled', admittedAtRead: false },
+        { scan: scanAt(9), dirty: 'handled' },
         { behind: undefined, events: [] },
       ],
       [
@@ -283,20 +283,9 @@ describe("one consumer's lifecycle", () => {
         { behind: 4, events: [] },
       ],
       [
-        'kept cluster key with cursor > scan → emits replay ahead',
+        'saved position above the scan (another node ran the key) → READY from the saved position',
         cluster,
-        record({ scan: scanAt(4), admittedAtRead: true }),
-        readInput({ reads: reads({ cursors: new Map([[C, cursor(6)]]) }) }),
-        { status: { type: 'READY' }, scan: scanAt(6), knownSavedPosition: 6 },
-        {
-          behind: 6,
-          events: [{ type: 'replayDetected', replay: { id: C, signal: 'ahead', position: 6 } }],
-        },
-      ],
-      [
-        'regained cluster key with cursor > scan → no replay signal',
-        cluster,
-        record({ scan: scanAt(4), admittedAtRead: false }),
+        record({ scan: scanAt(4) }),
         readInput({ reads: reads({ cursors: new Map([[C, cursor(6)]]) }) }),
         { status: { type: 'READY' }, scan: scanAt(6), knownSavedPosition: 6 },
         { behind: 6, events: [] },
@@ -559,7 +548,7 @@ describe("one consumer's lifecycle", () => {
         earned,
         { id: C, position: 9, outcome: 'noop' },
         { knownSavedPosition: 9, knownSavedAt: 1, dirty: undefined },
-        [{ type: 'replayDetected', replay: { id: C, signal: 'noop', position: 9 } }],
+        [{ type: 'replayDetected', id: C, position: 9 }],
       ],
       [
         'noop of earned (reportedLost) → emits replay noop',
@@ -567,7 +556,7 @@ describe("one consumer's lifecycle", () => {
         record({ scan: scanAt(9), knownSavedPosition: 4, dirty: 'reportedLost' }),
         { id: C, position: 9, outcome: 'noop' },
         { knownSavedPosition: 9, dirty: undefined },
-        [{ type: 'replayDetected', replay: { id: C, signal: 'noop', position: 9 } }],
+        [{ type: 'replayDetected', id: C, position: 9 }],
       ],
       [
         'noop of scanned-only position → no replay signal',

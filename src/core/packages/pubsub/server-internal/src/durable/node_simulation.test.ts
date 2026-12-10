@@ -465,22 +465,6 @@ describe('node simulation', () => {
     });
   });
 
-  it('signals a replay when another node saved past what this node handled', async () => {
-    const sim = await start();
-    sim.publish();
-    await sim.time.advance(timings.minCycleInterval);
-    sim.es.cursors.set(C, 9); // another node ran the key too
-    sim.publish(5);
-    await sim.time.advance(timings.minCycleInterval);
-    const signals = sim.steps.flatMap(({ event }) =>
-      Array.isArray(event)
-        ? event.flatMap((e) => (e.type === 'replayDetected' ? [e.replay] : []))
-        : []
-    );
-    expect(signals).toEqual([{ id: C, signal: 'ahead', position: 9 }]);
-    await sim.stop();
-  });
-
   it('clears AHEAD when the cursor is back under the checkpoint, even if the search then fails', async () => {
     const sim = await start();
     sim.es.cursors.set(C, 7); // a failover reports a lower checkpoint (4)

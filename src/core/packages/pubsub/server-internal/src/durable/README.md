@@ -184,7 +184,6 @@ wait covers; `handoff_timeline.test.ts` checks the derived relations and plays a
 phase offset between the two nodes' rounds.
 
 Events are handled twice only when a timing assumption breaks (a stalled node, a slow
-Elasticsearch, a failed view read). Two signals count such overlaps and are logged as warnings
-(`ReplaySignal`): a cursor write of a handled position that changed nothing, and a READ that
-finds the saved position above the scan position of a key the node kept. Storing positions for
-longer than 2s is logged too.
+Elasticsearch, a failed view read). One signal counts such overlaps and is logged as a warning
+(`replayDetected`): a cursor write of a handled position that changed nothing. Storing positions
+for longer than 2s is logged too.
