@@ -23,24 +23,80 @@ by a trace checker.
 | reported lost | The history-lost hook returned and the loss was logged. |
 | submitted, applied, acked | A cursor write was sent; Elasticsearch applied it; the node saw the answer. |
 | join wait | How long a node waits after its first acknowledged heartbeat with keys before it is admitted. |
+| cycle | One pass of the consumption machine, `READ` → `SEARCH` → `DELIVER` → `COMMIT` → `WAIT`. A failed cycle backs off in `WAIT`. |
+| consumer status | A key's state on this node across cycles: `READY`, `AHEAD`, `BACKOFF`, `HUNG` or `STOPPED`. |
+| work | What one `DELIVER` does for a key: the events `SEARCH` found, or a history loss to report. |
 
 ## Machines
 
-Three state-action machines, each split into `state.ts` (one flat type per control state and named
-action outcomes), `next.ts` (`nextActionMap`), `model.ts` (one branch per control state), and
-actions, run by one driver (`DurableRuntime.drive`) and logged by one shared event handler
-(`log_events.ts`):
+Three state-action machines (Lamport, *Computation and State Machines*), run by Core's driver
+(`run` in `@kbn/core-base-server-internal`) from `DurableRuntime.drive`, and logged by one
+event handler (`log_events.ts`). Each machine is written the same way:
 
-- **startup** (`startup/`): `ENSURE_STORAGE → CREATE_CURSORS → ACTIVE | DISABLED`, retrying
-  transient failures via `retryLaterBounded` (`retry.ts`). Not in the specs, whose traces start
-  once a node is enrolled.
-- **membership** (`membership/`): `VIEW → HEARTBEAT →` wait one interval (`owns` in
-  `membership/owns.ts` stays a pure function of the state). Separate from consumption because its
-  cadence is the liveness assumption: it must not wait behind DELIVER.
-- **consumption** (`consumption/`: `state.ts`, `next.ts`, `model.ts`, `consumer.ts`, `actions/`):
-  `WAIT → READ → SEARCH → DELIVER → COMMIT` (and `FINAL_COMMIT → DONE` on shutdown), one loop for
-  all keys of the node, with every per-consumer transition in `consumerAfter` (`consumer.ts`) and
-  cycle retries via `retryLater` (`retry.ts`).
+| Concept | Where | Role |
+|---|---|---|
+| control state | `controlState` of the state | The program counter: one state type per control state, carrying only its data |
+| step | `step(state, io, …)` → `{ action, transition }` | In this control state, run this action; when it returns this outcome, go there |
+| `SUCCESSORS` | one table per machine | The graph: every legal transition. Each `transition` is typed to its row, so a transition outside it does not compile; the table is snapshot-tested |
+| IO | `consumption/io.ts`, `startupIO`, `membershipIO` | The Elasticsearch and handler side; each action resolves with a named outcome |
+| invariant | `assertInvariants` (per machine) | Inv (§5.1.1), asserted after every transition by the tests and the node simulation, not in production |
+
+Time and jitter come with the results (the driver's `completedAt`, the action's `sample`), so
+the transitions are pure.
+
+### Consumption (`consumption/`)
+
+One loop for all keys of the node: `steps/` has one file per control state, `successors.ts`
+the graph, `consumer.ts` one consumer's lifecycle, `io.ts` and `actions/` the IO, and
+`machine.ts` the driver's `next` and `model`.
+
+| State | Action | Successors |
+|---|---|---|
+| `WAIT` | sleep `pause`, then wait up to `idle` for a wake | `READ`; `COMMIT` (failed); `FINAL_COMMIT` (stopping) |
+| `READ` | admission, checkpoint, events index UUID, cursors | `SEARCH` (consumers behind the checkpoint); `COMMIT` (none, a failure, or storage lost); `FINAL_COMMIT` |
+| `SEARCH` | one page per start position, then the UUID and the fence | `DELIVER` (work); `COMMIT` (none, a failure, or the index replaced); `FINAL_COMMIT` |
+| `DELIVER` | the handlers and the history-loss hooks | `COMMIT`; `FINAL_COMMIT` |
+| `COMMIT` | the due commit candidates | `WAIT` (the minimum pause, or a backoff after a failed cycle); `FINAL_COMMIT` |
+| `FINAL_COMMIT` | every commit candidate | `DONE` |
+| `DONE` | none | none |
+
+A failed cycle still goes through `COMMIT`, to store what is due, before the `WAIT` that backs
+off. Errors are caught in one place, the IO's `withFacts`, which turns them into `retryable`.
+
+One consumer's status (`STATUS_SUCCESSORS` in `consumer.ts`) changes only in `afterRead`,
+`afterSearch`, `afterDeliver` and `afterCommit`, applied to every consumer by `foldConsumers`:
+
+| Status | Meaning | Successors |
+|---|---|---|
+| `READY` | may read and be given work | `READY`, `AHEAD`, `BACKOFF`, `HUNG`, `STOPPED` |
+| `AHEAD` | the saved position is above the checkpoint (a failover), for at most `failoverGrace` | `AHEAD`, `READY`, `STOPPED` |
+| `BACKOFF` | the head failed; retry after `until` | `BACKOFF`, `READY`, `AHEAD`, `STOPPED` |
+| `HUNG` | a timed-out invocation has not settled | `HUNG`, `BACKOFF` (settled), `STOPPED` |
+| `STOPPED` | the position is not justified: indices lost or replaced (§13) | `STOPPED` |
+
+DELIVER's work (the events, or a history loss to report) is the `work` of the `DELIVER` state,
+not a status: a status lasts across cycles, work lasts one.
+
+### Startup (`startup.ts`)
+
+| State | Action | Successors |
+|---|---|---|
+| `ENSURE_STORAGE` | create or check both indices | `ENSURE_STORAGE` (retry); `CREATE_CURSORS`; `DISABLED` |
+| `CREATE_CURSORS` | every cluster-scope cursor at the checkpoint | `CREATE_CURSORS` (retry); `ACTIVE`; `DISABLED` |
+| `ACTIVE`, `DISABLED` | none | none |
+
+A retry is a self-loop with a backoff, within one budget for the whole startup. Not in the
+specs, whose traces start once a node is enrolled.
+
+### Membership (`membership.ts`)
+
+| State | Action | Successors |
+|---|---|---|
+| `VIEW` | read every node doc (a failed read keeps the previous view) | `HEARTBEAT`, at once |
+| `HEARTBEAT` | write this node's doc | `VIEW`, after one heartbeat interval |
+
+`owns` is a pure function of the state. Membership is separate from consumption because its
+cadence is the liveness assumption: it must not wait behind DELIVER.
 
 Cleanup and the checkpoint long-poll are plain repeated functions (`cleanup.ts`, `repeat.ts`).
 
@@ -53,36 +109,36 @@ node without the background-tasks role writes only the events it publishes.
 
 | `DurableLog.tla` | Code |
 |---|---|
-| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `readAction` in `consumption/actions/read.ts`: admission and settlement facts, then the checkpoint, the events index UUID, and the cluster-scope cursors (no fence read) |
-| `READFold` | `READ` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'READ', ... })` in `consumption/consumer.ts` |
+| `READStart`, `READCheckpoint`, `READIdentity`, `READState` | `readAction` in `consumption/actions/read.ts` (READ in `consumption/steps/read.ts`): admission and settlement facts, then the checkpoint, the events index UUID, and the cluster-scope cursors (no fence read) |
+| `READFold` | `consumption/steps/read.ts`, with `afterRead` in `consumption/consumer.ts` |
 | `SEARCHPages`, `SEARCHIdentity`, `SEARCHFence` | `searchAction` in `consumption/actions/search.ts`: the pages, then the events index UUID and the retention fence (the single fence read) |
-| `SEARCHFold` | `SEARCH` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'SEARCH', ... })`: `F <= start` delivers the page (`DELIVERING`) or advances scan; `F > start` reports history loss `start+1..F` (`LOSING`) and re-searches from `F` |
+| `SEARCHFold` | `consumption/steps/search.ts`, with `afterSearch`: `F <= start` makes the page work or advances the scan; `F > start` makes the history loss `start+1..F` work, and the next search starts from `F` |
 | `DELIVERInvoke`, `DELIVERComplete`, `DELIVERFail` | `deliverEvents` in `consumption/actions/deliver.ts`: outcome `handled` or `failed` |
 | `DELIVERReportStart`, `DELIVERReportDone` | `reportLost` in `consumption/actions/deliver.ts`: outcome `reportedLost` with its `recoveryTarget` |
-| `DELIVERFold` | `DELIVER` branch in `consumption/model.ts`, with `consumerAfter(..., { after: 'DELIVER', ... })` |
+| `DELIVERFold` | `consumption/steps/deliver.ts`, with `afterDeliver` |
 | `DELIVERRecover` | None: the recovery target is a commit candidate, due at the next COMMIT |
 | `DELIVERDiscard` | None (variant a) |
 | `MaySubmit` | Always true (variant a): `planCommit` in `consumption/consumer.ts` does not look at ownership |
-| `COMMITSubmit`, `COMMITSkip` | `planCommit`, `commitAction`, `submitPositions` in `consumption/actions/commit.ts` |
+| `COMMITSubmit`, `COMMITSkip` | `planCommit` (`consumption/consumer.ts`), `commitAction` and `submitPositions` (`consumption/actions/commit.ts`) |
 | `CursorApply` | The cursor script in `state_store.ts`: `updated` or `noop` per write |
-| `CursorAck`, `COMMITFold` | `COMMIT` / `FINAL_COMMIT` branches in `consumption/model.ts`, with `consumerAfter(..., { after: 'COMMIT', ... })` |
+| `CursorAck`, `COMMITFold` | `consumption/steps/commit.ts` and `final_commit.ts`, with `afterCommit` |
 | `CleanIdentity` | `readEventsIndex` at the start of `runCleanup` |
 | `CleanCheckpoint`, `CleanSearch` | `expiredPage`, on the events index's concrete name |
 | `CleanRaise` | `raiseFence` |
 | `CleanRecheck` | `readEventsIndex` immediately before the bulk delete; a replacement between this re-check and the delete is the accepted §13 disaster case (`Alias` / `ReusedName` in the spec) |
 | `CleanDelete` | The conditional bulk delete on the fixed concrete index (`.kibana_pubsub_events_001`) |
-| `Replace`, `FailLoud` | `consumerAfter` (`after: 'READ'`) stops a key whose cursor belongs to another events index UUID; `storage_lost` stops every key (`stopAllConsumers`) |
+| `Replace`, `FailLoud` | `afterRead` stops a key whose cursor belongs to another events index UUID, and every key on `storage_lost` |
 
 | `Handoff.tla` (variant a) | Code |
 |---|---|
-| `ViewRead` | `membershipActions.viewRead` (`membership/actions.ts`), folded by `membershipModel` (`membership/model.ts`) in `VIEW` |
-| `Heartbeat` | `membershipActions.heartbeat`, folded in `HEARTBEAT`; sets `lastAckAt`, `joinAckAt` |
+| `ViewRead` | `membershipIO.readView` (`membership.ts`), folded in the `VIEW` step |
+| `Heartbeat` | `membershipIO.heartbeat`, folded in the `HEARTBEAT` step; sets `lastAckAt`, `joinAckAt` |
 | `JoinWait` | `timings.joinWait`, derived by `timingsFor` in `constants.ts` |
-| `Owner`, `Admitted` | `owns` in `membership/owns.ts`; used by `readableIds` / `consumerAfter` (READ) and `DeliverDeps.admitted` (Invoke) |
+| `Owner`, `Admitted` | `owns` in `membership.ts`; used by `readableIds` / `afterRead` (READ) and `DeliverDeps.admitted` (Invoke) |
 | `Read`, `Invoke`, `Complete`, `Submit`, `Apply` | READ, `deliverEvents`, the `handled` outcome, COMMIT, the cursor script |
 | `A_MaySubmit` | Always true: what was earned is stored after admission ends |
 | `Hang` | A timed-out invocation: status `HUNG`, tracked by `settlements` in `invoke.ts`, withdrawn from the advertised keys after `hungGrace` |
-| `Stop`, `Leave` | `DurableRuntime.stop`: `FINAL_COMMIT → DONE`, the membership machine ends, then `leave` (`membership/actions.ts`) deletes the node doc conditionally |
+| `Stop`, `Leave` | `DurableRuntime.stop`: `FINAL_COMMIT → DONE`, the membership machine ends, then `leave` (`membership.ts`) deletes the node doc conditionally |
 | `RoundFirst` | Not implemented (the model's `FALSE`): a stalled node may replay once |
 
 ## Timings
