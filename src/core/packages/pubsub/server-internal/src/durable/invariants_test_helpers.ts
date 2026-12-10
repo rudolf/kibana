@@ -7,9 +7,22 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { STATUS_SUCCESSORS } from './consumer';
-import type { ConsumerRecord, ConsumptionConfig, ConsumptionState, StatusName } from './state';
-import { SUCCESSORS } from './successors';
+import { STATUS_SUCCESSORS } from './consumption/consumer';
+import type {
+  ConsumerRecord,
+  ConsumptionConfig,
+  ConsumptionState,
+  StatusName,
+} from './consumption/state';
+import { SUCCESSORS } from './consumption/successors';
+import { SUCCESSORS as MEMBERSHIP_SUCCESSORS, type MembershipState } from './membership';
+import { SUCCESSORS as STARTUP_SUCCESSORS, type StartupState } from './startup';
+
+/*
+ * The machines' invariants (Lamport §5.1.1: Inv), asserted by their tests and the node
+ * simulation after every transition; production does not run them. Given the previous state
+ * too, each also checks the step (Inv ∧ Next ⇒ Inv′ on the pair).
+ */
 
 /**
  * The consumption machine's invariant (Lamport §5.1.1: Inv), asserted by the model tests and the
@@ -17,7 +30,7 @@ import { SUCCESSORS } from './successors';
  * too, it also checks the step: the control and status successors, and that positions do not
  * move back.
  */
-export const assertInvariants = (
+export const assertConsumptionInvariants = (
   config: ConsumptionConfig,
   state: ConsumptionState,
   previous?: ConsumptionState
@@ -27,9 +40,7 @@ export const assertInvariants = (
   };
   const { timings } = config;
 
-  if ('errors' in state) {
-    check(Number.isInteger(state.errors) && state.errors >= 0, 'errors is a count');
-  }
+  check(Number.isInteger(state.errors) && state.errors >= 0, 'errors is a count');
   if (state.controlState === 'WAIT') {
     const longest = Math.max(timings.backpressureCap, timings.minCycleInterval);
     check(state.pause >= 0 && state.pause <= longest, 'a pause is at most the backpressure cap');
@@ -114,4 +125,63 @@ const assertConsumerStep = (
   if (!read && before.scan && after.scan && before.scan.indexUuid === after.scan.indexUuid) {
     check(after.scan.position >= before.scan.position, `${id}: the scan position never decreases`);
   }
+};
+
+const isRunning = (
+  state: StartupState
+): state is Extract<StartupState, { readonly errors: number }> => 'errors' in state;
+
+/**
+ * Startup's invariant (Lamport §5.1.1), asserted by its tests after every transition: the
+ * transition is in `SUCCESSORS`, and the attempts stay within one budget for the whole startup.
+ */
+export const assertStartupInvariants = (
+  state: StartupState,
+  maxAttempts: number,
+  previous?: StartupState
+): void => {
+  const check = (ok: boolean, clause: string) => {
+    if (!ok) throw new Error(`startup invariant violated in ${state.controlState}: ${clause}`);
+  };
+  if (isRunning(state)) {
+    check(state.errors >= 0 && state.errors < maxAttempts, 'attempts within the budget');
+  }
+  if (!previous) return;
+  const successors: readonly string[] = STARTUP_SUCCESSORS[previous.controlState];
+  check(
+    successors.includes(state.controlState),
+    `${previous.controlState} → ${state.controlState}`
+  );
+  if (isRunning(previous) && isRunning(state)) {
+    check(state.errors >= previous.errors, 'one budget: attempts are never reset');
+  }
+};
+
+/**
+ * Membership's invariant (Lamport §5.1.1), asserted by its tests after every transition: the
+ * transition is in `SUCCESSORS`; acknowledgements and views only move forward; a node joins
+ * only once it is acknowledged.
+ */
+export const assertMembershipInvariants = (
+  state: MembershipState,
+  previous?: MembershipState
+): void => {
+  const check = (ok: boolean, clause: string) => {
+    if (!ok) throw new Error(`membership invariant violated in ${state.controlState}: ${clause}`);
+  };
+  const { lastAckAt, joinAckAt } = state;
+  check(
+    joinAckAt === undefined || (lastAckAt !== undefined && joinAckAt <= lastAckAt),
+    'joined at an acknowledged heartbeat'
+  );
+  if (!previous) return;
+  const successors: readonly string[] = MEMBERSHIP_SUCCESSORS[previous.controlState];
+  check(
+    successors.includes(state.controlState),
+    `${previous.controlState} → ${state.controlState}`
+  );
+  const forward = (key: 'lastAckAt' | 'viewReadAt') =>
+    previous[key] === undefined || (state[key] ?? -Infinity) >= (previous[key] ?? -Infinity);
+  check(forward('lastAckAt'), 'lastAckAt never moves back');
+  check(forward('viewReadAt'), 'viewReadAt never moves back');
 };

@@ -8,7 +8,7 @@
  */
 
 import type { ConsumptionIO, ConsumptionOutcome, ConsumptionResult } from './io';
-import { assertInvariants } from './invariants';
+import { assertConsumptionInvariants } from '../invariants_test_helpers';
 import { consumptionMachine, consumptionStep } from './machine';
 import { planCommit } from './consumer';
 import type {
@@ -115,7 +115,7 @@ const step = (
     result(outcome, stopping),
     NOW
   );
-  assertInvariants(stepConfig, next.state, state);
+  assertConsumptionInvariants(stepConfig, next.state, state);
   return next;
 };
 

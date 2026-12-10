@@ -33,16 +33,11 @@ import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
 import { createEventLogger, type DurableEvent } from './log_events';
-import {
-  initialMembership,
-  leave,
-  membershipIO,
-  membershipMachine,
-  owns,
-  type NodeDocVersion,
-} from './membership';
+import { initialMembership, membershipMachine, owns } from './membership';
+import { leave, membershipIO, type NodeDocVersion } from './membership_io';
 import { pollDelay, repeat } from './repeat';
-import { startupIO, startupMachine, type StartPosition, type StartupState } from './startup';
+import { startupMachine, type StartPosition, type StartupState } from './startup';
+import { startupIO } from './startup_io';
 import { WakeSignal } from './wake_signal';
 
 export type { DeliveryHandler } from './consumption/actions/deliver';

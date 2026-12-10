@@ -7,11 +7,8 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
-import type { Action, Sleep, StateActionMachine, Step } from '@kbn/core-base-server-internal';
+import type { Action, StateActionMachine, Step } from '@kbn/core-base-server-internal';
 import { backoffDelay } from './constants';
-import { ensureStorage, readCheckpoint, retryableOutcome } from './indices';
-import { ensureCursor } from './state_store';
 import { transitionsFor, type StateOf, type StepOf } from './machine_types';
 
 /**
@@ -205,83 +202,5 @@ export const startupMachine = (
   model: (state, result) => {
     if (!isRunning(state)) throw new Error(`unexpected startup result in ${state.controlState}`);
     return startupStep(state, io, maxAttempts).transition(result);
-  },
-});
-
-/**
- * Startup's invariant (Lamport §5.1.1), asserted by its tests after every transition: the
- * transition is in `SUCCESSORS`, and the attempts stay within one budget for the whole startup.
- */
-export const assertStartupInvariants = (
-  state: StartupState,
-  maxAttempts: number,
-  previous?: StartupState
-): void => {
-  const check = (ok: boolean, clause: string) => {
-    if (!ok) throw new Error(`startup invariant violated in ${state.controlState}: ${clause}`);
-  };
-  if (isRunning(state)) {
-    check(state.errors >= 0 && state.errors < maxAttempts, 'attempts within the budget');
-  }
-  if (!previous) return;
-  const successors: readonly StateName[] = SUCCESSORS[previous.controlState];
-  check(
-    successors.includes(state.controlState),
-    `${previous.controlState} → ${state.controlState}`
-  );
-  if (isRunning(previous) && isRunning(state)) {
-    check(state.errors >= previous.errors, 'one budget: attempts are never reset');
-  }
-};
-
-export interface StartupDeps {
-  readonly client: ElasticsearchClient;
-  readonly serverless: boolean;
-  /**
-   * Every cluster-scope key. Their cursors are created by whichever node starts first, also one
-   * that runs none of them: it may publish before a node that does has started, and those
-   * events must not be skipped.
-   */
-  readonly clusterKeys: readonly string[];
-  readonly random: () => number;
-  readonly sleep: Sleep;
-  /** How long incomplete storage is polled before it is reported. */
-  readonly storageGrace: number;
-}
-
-/**
- * The startup machine's two idempotent actions. Each reports a transient Elasticsearch failure
- * as `retryable` and throws anything else.
- */
-export const startupIO = ({
-  client,
-  serverless,
-  clusterKeys,
-  random,
-  sleep,
-  storageGrace,
-}: StartupDeps): StartupIO => ({
-  ensureStorage: async (signal) => {
-    const storage = await ensureStorage({ client, serverless, grace: storageGrace, sleep, signal });
-    const sample = random();
-    switch (storage.type) {
-      case 'ready':
-        return { type: 'storage_ready', indexUuid: storage.uuid, sample };
-      case 'unusable':
-        return { type: 'storage_unusable', reason: storage.reason, sample };
-      case 'retryable':
-        return { ...storage, sample };
-    }
-  },
-  createCursors: async (indexUuid) => {
-    try {
-      const checkpoint = await readCheckpoint(client);
-      for (const key of clusterKeys) {
-        await ensureCursor(client, { key, uuid: indexUuid, seqNo: checkpoint });
-      }
-      return { type: 'cursors_ready', start: { indexUuid, checkpoint }, sample: random() };
-    } catch (error) {
-      return { ...retryableOutcome(error), sample: random() };
-    }
   },
 });

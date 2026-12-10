@@ -19,7 +19,6 @@ import {
   type KeySpec,
 } from './consumption/actions/deliver';
 import { initialRecord, planCommit, readableIds } from './consumption/consumer';
-import { assertInvariants } from './consumption/invariants';
 import { withFacts, type ConsumptionIO } from './consumption/io';
 import { consumptionMachine } from './consumption/machine';
 import type { ConsumerRecord, ConsumptionEvent, ConsumptionState } from './consumption/state';
@@ -27,6 +26,7 @@ import { C, config, N, timings } from './consumption/test_helpers';
 import { settlements } from './invoke';
 import { scheduler } from './scheduler_test_helpers';
 import { append, scriptedStore } from './scripted_store.mock';
+import { assertConsumptionInvariants } from './invariants_test_helpers';
 import { WakeSignal } from './wake_signal';
 
 const WALL = Date.parse('2026-01-10T00:00:00Z');
@@ -155,7 +155,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     let previous: ConsumptionState | undefined;
     for await (const step of run(consumptionMachine(io, config, keys), time)) {
       // Inv, and Inv ∧ Next ⇒ Inv′, on every step the real machine takes.
-      assertInvariants(config, step.state, previous);
+      assertConsumptionInvariants(config, step.state, previous);
       previous = step.state;
       steps.push(step);
     }

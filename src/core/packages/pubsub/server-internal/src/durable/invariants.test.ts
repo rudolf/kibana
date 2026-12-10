@@ -7,9 +7,9 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import { assertInvariants } from './invariants';
-import type { ConsumerRecord, ConsumptionState } from './state';
-import { C, config, event, record, scanAt } from './test_helpers';
+import { assertConsumptionInvariants } from './invariants_test_helpers';
+import type { ConsumerRecord, ConsumptionState } from './consumption/state';
+import { C, config, event, record, scanAt } from './consumption/test_helpers';
 
 const commit = (c: Partial<ConsumerRecord>): ConsumptionState => ({
   controlState: 'COMMIT',
@@ -18,9 +18,9 @@ const commit = (c: Partial<ConsumerRecord>): ConsumptionState => ({
   more: false,
 });
 
-describe('assertInvariants', () => {
+describe('assertConsumptionInvariants', () => {
   it('holds for a plain state', () => {
-    expect(() => assertInvariants(config, commit({ scan: scanAt(4) }))).not.toThrow();
+    expect(() => assertConsumptionInvariants(config, commit({ scan: scanAt(4) }))).not.toThrow();
   });
 
   it.each<[string, ConsumptionState, ConsumptionState | undefined, RegExp]>([
@@ -83,6 +83,6 @@ describe('assertInvariants', () => {
       /retryCap/,
     ],
   ])('detects %s', (_, state, previous, message) => {
-    expect(() => assertInvariants(config, state, previous)).toThrow(message);
+    expect(() => assertConsumptionInvariants(config, state, previous)).toThrow(message);
   });
 });

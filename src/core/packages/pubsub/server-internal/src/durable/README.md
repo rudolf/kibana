@@ -37,12 +37,14 @@ event handler (`log_events.ts`). Each machine is written the same way:
 |---|---|---|
 | control state | `controlState` of the state | The program counter: one state type per control state, carrying only its data |
 | step | `step(state, io, …)` → `{ action, transition }` | In this control state, run this action; when it returns this outcome, go there |
+| `transitionTo` | `transitionTo(state, 'TARGET', extras, events?, wait?)` | Builds the successor: typed to the state's `SUCCESSORS` row, carries the machine's base fields over, and requires every other field of the target |
 | `SUCCESSORS` | one table per machine | The graph: every legal transition. Each `transition` is typed to its row, so a transition outside it does not compile; the table is snapshot-tested |
-| IO | `consumption/io.ts`, `startupIO`, `membershipIO` | The Elasticsearch and handler side; each action resolves with a named outcome |
-| invariant | `assertInvariants` (per machine) | Inv (§5.1.1), asserted after every transition by the tests and the node simulation, not in production |
+| IO | `consumption/io.ts` and `consumption/actions/`, `startup_io.ts`, `membership_io.ts` | The Elasticsearch and handler side; each action resolves with a named outcome. The machine files hold only the pure machine |
+| invariant | `invariants_test_helpers.ts` | Inv (§5.1.1), asserted after every transition by the tests and the node simulation, not in production |
 
-Time and jitter come with the results (the driver's `completedAt`, the action's `sample`), so
-the transitions are pure.
+The step typing (`StateOf`, `SuccessorsOf`, `StepOf`, `Transition`, `transitionsFor`) is
+defined once, in `machine_types.ts`. Time and jitter come with the results (the driver's
+`completedAt`, the action's `sample`), so the transitions are pure.
 
 ### Consumption (`consumption/`)
 
@@ -131,14 +133,14 @@ node without the background-tasks role writes only the events it publishes.
 
 | `Handoff.tla` (variant a) | Code |
 |---|---|
-| `ViewRead` | `membershipIO.readView` (`membership.ts`), folded in the `VIEW` step |
+| `ViewRead` | `membershipIO.readView` (`membership_io.ts`), folded in the `VIEW` step (`membership.ts`) |
 | `Heartbeat` | `membershipIO.heartbeat`, folded in the `HEARTBEAT` step; sets `lastAckAt`, `joinAckAt` |
 | `JoinWait` | `timings.joinWait`, derived by `timingsFor` in `constants.ts` |
 | `Owner`, `Admitted` | `owns` in `membership.ts`; used by `readableIds` / `afterRead` (READ) and `DeliverDeps.admitted` (Invoke) |
 | `Read`, `Invoke`, `Complete`, `Submit`, `Apply` | READ, `deliverEvents`, the `handled` outcome, COMMIT, the cursor script |
 | `A_MaySubmit` | Always true: what was earned is stored after admission ends |
 | `Hang` | A timed-out invocation: status `HUNG`, tracked by `settlements` in `invoke.ts`, withdrawn from the advertised keys after `hungGrace` |
-| `Stop`, `Leave` | `DurableRuntime.stop`: `FINAL_COMMIT → DONE`, the membership machine ends, then `leave` (`membership.ts`) deletes the node doc conditionally |
+| `Stop`, `Leave` | `DurableRuntime.stop`: `FINAL_COMMIT → DONE`, the membership machine ends, then `leave` (`membership_io.ts`) deletes the node doc conditionally |
 | `RoundFirst` | Not implemented (the model's `FALSE`): a stalled node may replay once |
 
 ## Timings
