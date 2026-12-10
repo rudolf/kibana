@@ -11,15 +11,13 @@ import { backoffDelay } from '../../constants';
 import { afterCommit, foldConsumers } from '../consumer';
 import type { CommitOutcome, ConsumptionIO } from '../io';
 import {
-  go,
   transitionTo,
   type Consumers,
   type ConsumptionConfig,
   type ConsumptionEvent,
+  type ConsumptionStep,
   type CursorWrite,
   type Cycle,
-  type StepOf,
-  type Transition,
 } from '../state';
 
 export const Name = 'COMMIT' as const;
@@ -64,49 +62,42 @@ export const step = (
   state: State,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<typeof Name, CommitOutcome> => ({
+): ConsumptionStep<typeof Name, CommitOutcome> => ({
   action: () => io.commit(state.consumers, false),
   transition: (result, now) => {
     const { timings } = config;
-    const backOff = (
-      consumers: Consumers,
-      error: string,
-      events: readonly ConsumptionEvent[] = []
-    ): Transition<typeof Name> => {
+    // A failed cycle backs off: a jittered pause that grows with each failed cycle in a row.
+    const backoff = () => {
       const errors = state.errors + 1;
-      const pause = backoffDelay(
-        result.sample,
-        errors,
-        timings.backpressureBase,
-        timings.backpressureCap
-      );
-      return go(transitionTo({ consumers }, 'WAIT', { errors, pause, idle: 0 }), [
-        ...events,
-        { type: 'cycleFailed', error, delay: pause },
-      ]);
+      const { backpressureBase: base, backpressureCap: cap } = timings;
+      return { errors, pause: backoffDelay(result.sample, errors, base, cap) };
     };
 
     if (result.type === 'retryable') {
-      return result.stopping
-        ? go(transitionTo({ consumers: state.consumers }, 'FINAL_COMMIT', {}))
-        : backOff(state.consumers, result.error);
+      if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', {});
+      const { errors, pause } = backoff();
+      const failed = { type: 'cycleFailed', error: result.error, delay: pause } as const;
+      return transitionTo(state, 'WAIT', { errors, pause, idle: 0 }, [failed]);
     }
 
     const { consumers, events } = foldWrites(state.consumers, config, result, now);
-    if (result.stopping) {
-      return go(transitionTo({ consumers }, 'FINAL_COMMIT', {}), events);
-    }
-    const failed = result.writes.find(({ outcome }) => outcome === 'failed');
+    if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', { consumers }, events);
+    const failedWrite = result.writes.find(({ outcome }) => outcome === 'failed');
     const failure =
       state.failure ??
-      (failed && `could not store the position of "${failed.id}": ${failed.error}`);
+      (failedWrite && `could not store the position of "${failedWrite.id}": ${failedWrite.error}`);
     if (failure !== undefined) {
-      return backOff(consumers, failure, events);
+      const { errors, pause } = backoff();
+      const failed = { type: 'cycleFailed', error: failure, delay: pause } as const;
+      return transitionTo(state, 'WAIT', { consumers, errors, pause, idle: 0 }, [
+        ...events,
+        failed,
+      ]);
     }
     const pause = timings.minCycleInterval;
     const idle = state.more
       ? 0
       : Math.max(0, idleFor(consumers, now, timings.heartbeatInterval) - pause);
-    return go(transitionTo({ consumers }, 'WAIT', { errors: 0, pause, idle }), events);
+    return transitionTo(state, 'WAIT', { consumers, errors: 0, pause, idle }, events);
   },
 });

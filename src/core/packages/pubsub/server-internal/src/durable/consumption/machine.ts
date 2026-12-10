@@ -10,15 +10,14 @@
 import type { StateActionMachine } from '@kbn/core-base-server-internal';
 import { errorMessage } from '../constants';
 import type { ConsumptionIO, ConsumptionOutcome, ConsumptionResult } from './io';
-import {
-  go,
-  type Consumers,
-  type ConsumptionConfig,
-  type ConsumptionEvent,
-  type ConsumptionState,
-  type NonTerminalState,
-  type StateName,
-  type StepOf,
+import type {
+  Consumers,
+  ConsumptionConfig,
+  ConsumptionEvent,
+  ConsumptionState,
+  ConsumptionStep,
+  NonTerminalState,
+  StateName,
 } from './state';
 import { STEPS } from './successors';
 
@@ -30,13 +29,13 @@ export const consumptionStep = (
   state: NonTerminalState,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<StateName, ConsumptionOutcome> =>
+): ConsumptionStep<StateName, ConsumptionOutcome> =>
   (
     STEPS[state.controlState] as unknown as (
       state: NonTerminalState,
       io: ConsumptionIO,
       config: ConsumptionConfig
-    ) => StepOf<StateName, ConsumptionOutcome>
+    ) => ConsumptionStep<StateName, ConsumptionOutcome>
   )(state, io, config);
 
 /**
@@ -55,25 +54,30 @@ export const consumptionMachine = (
     initialState: { controlState: 'READ', consumers: initialConsumers, errors: 0 },
     next: (state) => (state.controlState === 'DONE' ? null : stepOf(state).action),
     model: (state, result) => {
-      if (state.controlState === 'DONE') return go(state);
+      if (state.controlState === 'DONE') return { state, event: [], wait: 0 };
       try {
         // Actions turn their errors into `retryable`: a rejection is a bug, like a throw below.
         if (!result.ok) throw result.error;
         return stepOf(state).transition(result.value, result.completedAt);
       } catch (error) {
-        // A bug must not end the machine silently: report it, then wait and read again.
-        const { consumers } = state;
-        const errors = 'errors' in state ? state.errors : 0;
+        // A bug must not end the machine silently: report it, then wait and read again. This
+        // is the one transition outside SUCCESSORS.
+        const { consumers, errors } = state;
         const message = `pubsub consumption step failed: ${errorMessage(error)}`;
         if (result.ok && result.value.stopping) {
-          return go({ controlState: 'DONE', consumers }, [
-            { type: 'cycleFailed', error: message, delay: 0 },
-          ]);
+          const event = [{ type: 'cycleFailed', error: message, delay: 0 } as const];
+          return { state: { controlState: 'DONE', consumers, errors }, event, wait: 0 };
         }
-        const delay = config.timings.backpressureCap;
-        return go({ controlState: 'WAIT', consumers, errors: errors + 1, pause: delay, idle: 0 }, [
-          { type: 'cycleFailed', error: message, delay },
-        ]);
+        const pause = config.timings.backpressureCap;
+        const event = [{ type: 'cycleFailed', error: message, delay: pause } as const];
+        const waiting = {
+          controlState: 'WAIT',
+          consumers,
+          errors: errors + 1,
+          pause,
+          idle: 0,
+        } as const;
+        return { state: waiting, event, wait: 0 };
       }
     },
   };

@@ -10,21 +10,20 @@
 import { planCommit } from '../consumer';
 import type { CommitOutcome, ConsumptionIO } from '../io';
 import {
-  go,
   transitionTo,
   type Consumers,
   type ConsumptionConfig,
   type ConsumptionEvent,
-  type StepOf,
+  type ConsumptionStep,
+  type Cycle,
 } from '../state';
 import { foldWrites } from './commit';
 
 export const Name = 'FINAL_COMMIT' as const;
 
 /** Shutdown: store every candidate, report anything left unsaved, then DONE. */
-export interface State {
+export interface State extends Cycle {
   readonly controlState: typeof Name;
-  readonly consumers: Consumers;
 }
 
 /** In FINAL_COMMIT, write every candidate, then DONE, reporting the positions not saved. */
@@ -32,7 +31,7 @@ export const step = (
   state: State,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<typeof Name, CommitOutcome> => ({
+): ConsumptionStep<typeof Name, CommitOutcome> => ({
   action: () => io.commit(state.consumers, true),
   transition: (result, now) => {
     const unsaved = (consumers: Consumers): ConsumptionEvent[] =>
@@ -42,12 +41,9 @@ export const step = (
       }));
     if (result.type === 'retryable') {
       const failed = { type: 'cycleFailed', error: result.error, delay: 0 } as const;
-      return go(transitionTo({ consumers: state.consumers }, 'DONE', {}), [
-        failed,
-        ...unsaved(state.consumers),
-      ]);
+      return transitionTo(state, 'DONE', {}, [failed, ...unsaved(state.consumers)]);
     }
     const { consumers, events } = foldWrites(state.consumers, config, result, now);
-    return go(transitionTo({ consumers }, 'DONE', {}), [...events, ...unsaved(consumers)]);
+    return transitionTo(state, 'DONE', { consumers }, [...events, ...unsaved(consumers)]);
   },
 });

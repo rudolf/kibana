@@ -7,9 +7,9 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { Action, Step } from '@kbn/core-base-server-internal';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import type { DurableTimings } from '../constants';
+import { transitionsFor, type StepOf } from '../machine_types';
 import type { StoredEvent } from '../event_store';
 import type { CursorDoc } from '../state_store';
 import type * as COMMIT from './steps/commit';
@@ -20,7 +20,7 @@ import type * as READ from './steps/read';
 import type * as SEARCH from './steps/search';
 import type * as WAIT from './steps/wait';
 import type { Result } from './io';
-import type { SuccessorsOf } from './successors';
+import type { SUCCESSORS } from './successors';
 
 /**
  * The data of the node's consumption machine (§14): the control states (one per file in
@@ -184,45 +184,35 @@ export type ConsumptionState =
 
 export type StateName = ConsumptionState['controlState'];
 export type NonTerminalState = Exclude<ConsumptionState, DONE.State>;
-export type StateOf<TName extends StateName> = Extract<ConsumptionState, { controlState: TName }>;
 
-/** What every control state of a running cycle carries. */
+/** What every control state carries over to the next. */
 export interface Cycle {
   readonly consumers: Consumers;
   /** Consecutive failed cycles, for backpressure. */
   readonly errors: number;
 }
 
-/**
- * Builds the next state from what it carries over (`carry`) and what it adds (`extras`): every
- * field of the target that `carry` lacks is required, so no field is forgotten or left over.
- */
-export const transitionTo = <TCarry extends object, TTo extends StateName>(
-  carry: TCarry,
-  controlState: TTo,
-  extras: Omit<StateOf<TTo>, keyof TCarry | 'controlState'>
-): StateOf<TTo> => ({ ...carry, controlState, ...extras } as unknown as StateOf<TTo>);
-
-/** A transition out of `TName`, to a state in its row of `SUCCESSORS` (the driver's step). */
-export type Transition<TName extends StateName> = Step<
-  StateOf<SuccessorsOf<TName>>,
-  readonly ConsumptionEvent[]
->;
-
-/**
- * One control state's step (Lamport's ⟨s, α, t⟩): the action α to run in state s, and the pure
- * transition from its result (and the time it completed) to t.
- */
-export interface StepOf<TName extends StateName, TOutcome> {
-  readonly action: Action<Result<TOutcome>>;
-  readonly transition: (result: Result<TOutcome>, now: number) => Transition<TName>;
+/** The consumption machine, for the shared step typing (`machine_types.ts`). */
+export interface Consumption {
+  readonly state: ConsumptionState;
+  readonly graph: typeof SUCCESSORS;
+  readonly event: ConsumptionEvent;
 }
 
-/** The consumption machine acts in its actions (WAIT sleeps): a transition never waits. */
-export const go = <S extends ConsumptionState>(
-  state: S,
-  events: readonly ConsumptionEvent[] = []
-): Step<S, readonly ConsumptionEvent[]> => ({ state, event: events, wait: 0 });
+/**
+ * A step of the consumption machine. Its transition takes the action's result (actions never
+ * reject: errors are `retryable`) and the time it completed; the machine acts in its actions
+ * (WAIT sleeps), so a transition never waits.
+ */
+export type ConsumptionStep<TName extends StateName, TOutcome> = StepOf<
+  Consumption,
+  TName,
+  Result<TOutcome>,
+  [result: Result<TOutcome>, now: number]
+>;
+
+/** `transitionTo(state, 'TARGET', extras, events?)`: the consumers and errors carry over. */
+export const transitionTo = transitionsFor<Consumption, keyof Cycle>(['consumers', 'errors']);
 
 /*
  * Typed events emitted by the transitions (Lamport's augmented state), for logging and tests.

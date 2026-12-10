@@ -8,16 +8,11 @@
  */
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
-import type {
-  Action,
-  ActionResult,
-  Sleep,
-  StateActionMachine,
-  Step,
-} from '@kbn/core-base-server-internal';
+import type { Action, Sleep, StateActionMachine, Step } from '@kbn/core-base-server-internal';
 import { backoffDelay } from './constants';
 import { ensureStorage, readCheckpoint, retryableOutcome } from './indices';
 import { ensureCursor } from './state_store';
+import { transitionsFor, type StateOf, type StepOf } from './machine_types';
 
 /**
  * Startup (§3, §13) as a state-action machine: ENSURE_STORAGE → CREATE_CURSORS → ACTIVE, or
@@ -48,7 +43,7 @@ export type StartupState =
   | { readonly controlState: 'DISABLED'; readonly reason: string };
 
 type StateName = StartupState['controlState'];
-type StateOf<TName extends StateName> = Extract<StartupState, { controlState: TName }>;
+type Running = StateOf<Startup, 'ENSURE_STORAGE' | 'CREATE_CURSORS'>;
 
 /** The startup graph; a retry is a self-loop. */
 export const SUCCESSORS = {
@@ -57,8 +52,6 @@ export const SUCCESSORS = {
   ACTIVE: [],
   DISABLED: [],
 } as const satisfies Record<StateName, readonly StateName[]>;
-
-type SuccessorsOf<TName extends StateName> = (typeof SUCCESSORS)[TName][number];
 
 /** A transient failure: retry. */
 interface Retryable {
@@ -98,36 +91,35 @@ export interface StartupIO {
   readonly createCursors: (indexUuid: string) => Promise<CreateCursorsOutcome>;
 }
 
-type Transition<TName extends StateName> = Step<
-  StateOf<SuccessorsOf<TName>>,
-  readonly StartupEvent[]
->;
-
-interface StepOf<TName extends StateName, TOutcome> {
-  readonly action: Action<TOutcome>;
-  /** A rejected action is a bug or a misconfiguration: DISABLED, not retried. */
-  readonly transition: (result: ActionResult<TOutcome>) => Transition<TName>;
+/** The startup machine, for the shared step typing (`machine_types.ts`). */
+interface Startup {
+  readonly state: StartupState;
+  readonly graph: typeof SUCCESSORS;
+  readonly event: StartupEvent;
 }
+
+/** Nothing carries over by itself: the attempts are carried explicitly, into CREATE_CURSORS. */
+const transitionTo = transitionsFor<Startup>();
 
 const BACKOFF_BASE = 2_000;
 const BACKOFF_CAP = 30_000;
 const BACKOFF_MIN = 1_000;
 
-const disabled = (reason: string): Step<StateOf<'DISABLED'>, readonly StartupEvent[]> => ({
-  state: { controlState: 'DISABLED', reason },
-  event: [{ type: 'disabled', reason }],
-  wait: 0,
-});
+const disabled = (state: Running, reason: string) =>
+  transitionTo(state, 'DISABLED', { reason }, [{ type: 'disabled', reason }]);
 
-/** Retries `state` after a backoff, or DISABLED once the startup's attempts are used up. */
-const retry = <TState extends StateOf<'ENSURE_STORAGE' | 'CREATE_CURSORS'>>(
+/**
+ * A retry is a self-loop: the same state, one more attempt, after a backoff; DISABLED once the
+ * startup's attempts are used up.
+ */
+const retry = <TState extends Running>(
   state: TState,
   error: string,
   sample: number,
   maxAttempts: number
-): Step<TState | StateOf<'DISABLED'>, readonly StartupEvent[]> => {
+): Step<TState | StateOf<Startup, 'DISABLED'>, readonly StartupEvent[]> => {
   const errors = state.errors + 1;
-  if (errors >= maxAttempts) return disabled(`${error} (after ${errors} attempts)`);
+  if (errors >= maxAttempts) return disabled(state, `${error} (after ${errors} attempts)`);
   const delay = backoffDelay(sample, errors, BACKOFF_BASE, BACKOFF_CAP) + BACKOFF_MIN;
   return {
     state: { ...state, errors },
@@ -139,25 +131,26 @@ const retry = <TState extends StateOf<'ENSURE_STORAGE' | 'CREATE_CURSORS'>>(
 const STEPS = {
   /** In ENSURE_STORAGE, create or check both indices; then CREATE_CURSORS in the events index. */
   ENSURE_STORAGE: (
-    state: StateOf<'ENSURE_STORAGE'>,
+    state: StateOf<Startup, 'ENSURE_STORAGE'>,
     io: StartupIO,
     maxAttempts: number
-  ): StepOf<'ENSURE_STORAGE', EnsureStorageOutcome> => ({
+  ): StepOf<Startup, 'ENSURE_STORAGE', EnsureStorageOutcome> => ({
     action: io.ensureStorage,
     transition: (result) => {
-      if (!result.ok) return disabled(result.error.message);
+      // A rejected action is a bug or a misconfiguration: not retried.
+      if (!result.ok) return disabled(state, result.error.message);
       const outcome = result.value;
       switch (outcome.type) {
         case 'storage_ready': {
           const { indexUuid } = outcome;
-          return {
-            state: { controlState: 'CREATE_CURSORS', indexUuid, errors: state.errors },
-            event: [{ type: 'storageReady', indexUuid }],
-            wait: 0,
-          };
+          // One budget for the whole startup: the attempts so far carry over.
+          const event = { type: 'storageReady', indexUuid } as const;
+          return transitionTo(state, 'CREATE_CURSORS', { indexUuid, errors: state.errors }, [
+            event,
+          ]);
         }
         case 'storage_unusable':
-          return disabled(outcome.reason);
+          return disabled(state, outcome.reason);
         case 'retryable':
           return retry(state, outcome.error, outcome.sample, maxAttempts);
       }
@@ -166,21 +159,17 @@ const STEPS = {
 
   /** In CREATE_CURSORS, create every cluster-scope cursor at the checkpoint; then ACTIVE. */
   CREATE_CURSORS: (
-    state: StateOf<'CREATE_CURSORS'>,
+    state: StateOf<Startup, 'CREATE_CURSORS'>,
     io: StartupIO,
     maxAttempts: number
-  ): StepOf<'CREATE_CURSORS', CreateCursorsOutcome> => ({
+  ): StepOf<Startup, 'CREATE_CURSORS', CreateCursorsOutcome> => ({
     action: () => io.createCursors(state.indexUuid),
     transition: (result) => {
-      if (!result.ok) return disabled(result.error.message);
+      if (!result.ok) return disabled(state, result.error.message);
       const outcome = result.value;
       switch (outcome.type) {
         case 'cursors_ready':
-          return {
-            state: { controlState: 'ACTIVE', start: outcome.start },
-            event: [{ type: 'active' }],
-            wait: 0,
-          };
+          return transitionTo(state, 'ACTIVE', { start: outcome.start }, [{ type: 'active' }]);
         case 'retryable':
           return retry(state, outcome.error, outcome.sample, maxAttempts);
       }
@@ -192,19 +181,19 @@ type StartupOutcome = EnsureStorageOutcome | CreateCursorsOutcome;
 
 /** The step of a running state: the one cast of the dispatch. */
 export const startupStep = (
-  state: StateOf<'ENSURE_STORAGE' | 'CREATE_CURSORS'>,
+  state: Running,
   io: StartupIO,
   maxAttempts: number
-): StepOf<StateName, StartupOutcome> =>
+): StepOf<Startup, StateName, StartupOutcome> =>
   (
     STEPS[state.controlState] as unknown as (
-      state: StartupState,
+      state: Running,
       io: StartupIO,
       maxAttempts: number
-    ) => StepOf<StateName, StartupOutcome>
+    ) => StepOf<Startup, StateName, StartupOutcome>
   )(state, io, maxAttempts);
 
-const isRunning = (state: StartupState): state is StateOf<'ENSURE_STORAGE' | 'CREATE_CURSORS'> =>
+const isRunning = (state: StartupState): state is Running =>
   state.controlState === 'ENSURE_STORAGE' || state.controlState === 'CREATE_CURSORS';
 
 export const startupMachine = (

@@ -51,7 +51,7 @@ describe('assertInvariants', () => {
     ],
     [
       'a transition outside SUCCESSORS',
-      { controlState: 'DONE', consumers: new Map() },
+      { controlState: 'DONE', consumers: new Map(), errors: 0 },
       { controlState: 'WAIT', consumers: new Map(), errors: 0, pause: 0, idle: 0 },
       /WAIT → DONE is in SUCCESSORS/,
     ],

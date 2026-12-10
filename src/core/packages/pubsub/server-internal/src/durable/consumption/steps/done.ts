@@ -7,12 +7,11 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import type { Consumers } from '../state';
+import type { Cycle } from '../state';
 
 export const Name = 'DONE' as const;
 
 /** The machine has ended: no action. */
-export interface State {
+export interface State extends Cycle {
   readonly controlState: typeof Name;
-  readonly consumers: Consumers;
 }

@@ -100,6 +100,7 @@ const states = {
   FINAL_COMMIT: {
     controlState: 'FINAL_COMMIT',
     consumers: consumersOf({ scan: scanAt(9), dirty: 'handled' }),
+    errors: 0,
   } as const,
 };
 
@@ -635,7 +636,7 @@ describe('consumptionMachine', () => {
 
   it('starts in READ and has no action in DONE', () => {
     expect(machine.initialState.controlState).toBe('READ');
-    expect(machine.next({ controlState: 'DONE', consumers: consumersOf() })).toBeNull();
+    expect(machine.next({ controlState: 'DONE', consumers: consumersOf(), errors: 0 })).toBeNull();
   });
 
   it.each<[string, Parameters<typeof machine.model>[1]]>([

@@ -11,13 +11,12 @@ import { PAGE_SIZE } from '../../constants';
 import { afterSearch, foldConsumers, type SearchInput } from '../consumer';
 import type { ConsumptionIO, SearchOutcome } from '../io';
 import {
-  go,
   transitionTo,
   type ConsumptionConfig,
+  type ConsumptionStep,
   type Cycle,
   type Group,
   type Reads,
-  type StepOf,
 } from '../state';
 
 export const Name = 'SEARCH' as const;
@@ -38,22 +37,16 @@ export const step = (
   state: State,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<typeof Name, SearchOutcome> => ({
+): ConsumptionStep<typeof Name, SearchOutcome> => ({
   action: () => io.search(state.reads, state.groups),
   transition: (result) => {
-    const { errors } = state;
-    if (result.stopping) {
-      return go(transitionTo({ consumers: state.consumers }, 'FINAL_COMMIT', {}));
-    }
+    if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', {});
     if (result.type === 'retryable') {
-      const failure = result.error;
-      return go(
-        transitionTo({ consumers: state.consumers, errors }, 'COMMIT', { more: false, failure })
-      );
+      return transitionTo(state, 'COMMIT', { more: false, failure: result.error });
     }
     if (result.type === 'index_replaced') {
       // The pages are not justified: drop them, and READ again after the minimum pause.
-      return go(transitionTo({ consumers: state.consumers, errors }, 'COMMIT', { more: true }));
+      return transitionTo(state, 'COMMIT', { more: true });
     }
 
     const { indexUuid, checkpoint } = state.reads;
@@ -78,8 +71,8 @@ export const step = (
       return page && afterSearch(record, info, page);
     });
     if (work.length > 0) {
-      return go(transitionTo({ consumers, errors }, 'DELIVER', { work, more, failure }));
+      return transitionTo(state, 'DELIVER', { consumers, work, more, failure });
     }
-    return go(transitionTo({ consumers, errors }, 'COMMIT', { more, failure }));
+    return transitionTo(state, 'COMMIT', { consumers, more, failure });
   },
 });

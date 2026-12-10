@@ -10,12 +10,11 @@
 import { afterRead, foldConsumers } from '../consumer';
 import type { ConsumptionIO, ReadOutcome } from '../io';
 import {
-  go,
   transitionTo,
   type ConsumptionConfig,
+  type ConsumptionStep,
   type Cycle,
   type Group,
-  type StepOf,
 } from '../state';
 
 export const Name = 'READ' as const;
@@ -44,18 +43,12 @@ export const step = (
   state: State,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<typeof Name, ReadOutcome> => ({
+): ConsumptionStep<typeof Name, ReadOutcome> => ({
   action: () => io.read(state.consumers),
   transition: (result, now) => {
-    const { errors } = state;
-    if (result.stopping) {
-      return go(transitionTo({ consumers: state.consumers }, 'FINAL_COMMIT', {}));
-    }
+    if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', {});
     if (result.type === 'retryable') {
-      const failure = result.error;
-      return go(
-        transitionTo({ consumers: state.consumers, errors }, 'COMMIT', { more: false, failure })
-      );
+      return transitionTo(state, 'COMMIT', { more: false, failure: result.error });
     }
 
     const { admitted, settled, at } = result;
@@ -79,8 +72,8 @@ export const step = (
     );
     const groups = groupByStart(behind);
     if (reads && groups.length > 0) {
-      return go(transitionTo({ consumers, errors }, 'SEARCH', { reads, groups }), events);
+      return transitionTo(state, 'SEARCH', { consumers, reads, groups }, events);
     }
-    return go(transitionTo({ consumers, errors }, 'COMMIT', { more: false }), events);
+    return transitionTo(state, 'COMMIT', { consumers, more: false }, events);
   },
 });

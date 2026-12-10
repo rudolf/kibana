@@ -10,12 +10,11 @@
 import { afterDeliver, foldConsumers } from '../consumer';
 import type { ConsumptionIO, DeliverOutcome } from '../io';
 import {
-  go,
   transitionTo,
   type ConsumptionConfig,
+  type ConsumptionStep,
   type Cycle,
   type Outcome,
-  type StepOf,
   type Work,
 } from '../state';
 
@@ -46,40 +45,27 @@ export const step = (
   state: State,
   io: ConsumptionIO,
   config: ConsumptionConfig
-): StepOf<typeof Name, DeliverOutcome> => ({
+): ConsumptionStep<typeof Name, DeliverOutcome> => ({
   action: () => io.deliver(state.work),
   transition: (result, now) => {
-    const { errors } = state;
     if (result.type === 'retryable') {
       // Nothing was earned; COMMIT still stores what is due.
-      return result.stopping
-        ? go(transitionTo({ consumers: state.consumers }, 'FINAL_COMMIT', {}))
-        : go(
-            transitionTo({ consumers: state.consumers, errors }, 'COMMIT', {
-              more: false,
-              failure: result.error,
-            })
-          );
+      if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', {});
+      return transitionTo(state, 'COMMIT', { more: false, failure: result.error });
     }
 
     const outcomes = new Map(result.outcomes.map((outcome) => [outcome.id, outcome]));
-    const { sample } = result;
+    const { sample, duration, slowest } = result;
     const folded = foldConsumers(state.consumers, config, (record, info) => {
       const outcome = outcomes.get(info.id);
       return outcome && afterDeliver(record, info, outcome, { now, sample }, config.timings);
     });
     const { consumers } = folded;
-    const { duration, slowest } = result;
     const events = [...folded.events, { type: 'delivered', duration, slowest } as const];
     // What was earned is kept, also when stopping.
-    if (result.stopping) {
-      return go(transitionTo({ consumers }, 'FINAL_COMMIT', {}), events);
-    }
+    if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', { consumers }, events);
     // Work cut short (deadline, admission) or a loss reported: read again at once.
     const more = state.more || result.outcomes.some(unfinished);
-    return go(
-      transitionTo({ consumers, errors }, 'COMMIT', { more, failure: state.failure }),
-      events
-    );
+    return transitionTo(state, 'COMMIT', { consumers, more, failure: state.failure }, events);
   },
 });

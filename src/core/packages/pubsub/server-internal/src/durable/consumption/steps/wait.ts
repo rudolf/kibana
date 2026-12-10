@@ -8,7 +8,7 @@
  */
 
 import type { ConsumptionIO, WaitOutcome } from '../io';
-import { go, transitionTo, type Cycle, type StepOf } from '../state';
+import { transitionTo, type ConsumptionStep, type Cycle } from '../state';
 
 export const Name = 'WAIT' as const;
 
@@ -20,18 +20,16 @@ export interface State extends Cycle {
 }
 
 /** In WAIT, sleep and wait for a wake; then READ, or FINAL_COMMIT once the node is stopping. */
-export const step = (state: State, io: ConsumptionIO): StepOf<typeof Name, WaitOutcome> => ({
+export const step = (
+  state: State,
+  io: ConsumptionIO
+): ConsumptionStep<typeof Name, WaitOutcome> => ({
   action: () => io.wait(state.pause, state.idle),
   transition: (result) => {
-    const { consumers, errors } = state;
-    if (result.stopping) {
-      return go(transitionTo({ consumers }, 'FINAL_COMMIT', {}));
-    }
+    if (result.stopping) return transitionTo(state, 'FINAL_COMMIT', {});
     if (result.type === 'retryable') {
-      return go(
-        transitionTo({ consumers, errors }, 'COMMIT', { more: false, failure: result.error })
-      );
+      return transitionTo(state, 'COMMIT', { more: false, failure: result.error });
     }
-    return go(transitionTo({ consumers, errors }, 'READ', {}));
+    return transitionTo(state, 'READ', {});
   },
 });

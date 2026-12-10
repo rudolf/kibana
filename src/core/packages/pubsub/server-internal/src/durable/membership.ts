@@ -9,13 +9,9 @@
 
 import { createHash } from 'crypto';
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
-import type {
-  Action,
-  ActionResult,
-  StateActionMachine,
-  Step,
-} from '@kbn/core-base-server-internal';
+import type { Action, StateActionMachine } from '@kbn/core-base-server-internal';
 import { STATE_INDEX, type DurableTimings } from './constants';
+import { transitionsFor, type StateOf, type StepOf } from './machine_types';
 import { statusCode } from './indices';
 import { nodeId } from './state_store';
 
@@ -58,8 +54,6 @@ export const SUCCESSORS = {
   VIEW: ['HEARTBEAT'],
   HEARTBEAT: ['VIEW'],
 } as const satisfies Record<StateName, readonly StateName[]>;
-
-type SuccessorsOf<TName extends StateName> = (typeof SUCCESSORS)[TName][number];
 
 export interface ViewDoc {
   readonly id: string;
@@ -159,68 +153,61 @@ const nextPeers = (
   return peers;
 };
 
-type Transition<TName extends StateName> = Step<
-  StateIn<SuccessorsOf<TName>>,
-  readonly MembershipEvent[]
->;
-
-interface StepOf<TName extends StateName, TResult> {
-  readonly action: Action<TResult>;
-  /** A rejected action is a failed step; time is when the action completed. */
-  readonly transition: (result: ActionResult<TResult>) => Transition<TName>;
+/** The membership machine, for the shared step typing (`machine_types.ts`). */
+interface Membership {
+  readonly state: MembershipState;
+  readonly graph: typeof SUCCESSORS;
+  readonly event: MembershipEvent;
 }
+
+/** What this node knows about the cluster carries over from one step to the next. */
+const transitionTo = transitionsFor<Membership, keyof View>([
+  'lastAckAt',
+  'joinAckAt',
+  'viewReadAt',
+  'peers',
+]);
 
 const STEPS = {
   /** In VIEW, read the view (a failed read keeps the previous one); then HEARTBEAT at once. */
   VIEW: (
-    state: StateIn<'VIEW'>,
+    state: StateOf<Membership, 'VIEW'>,
     io: MembershipIO,
     config: MembershipConfig
-  ): StepOf<'VIEW', ViewRead> => ({
+  ): StepOf<Membership, 'VIEW', ViewRead> => ({
     action: io.readView,
+    // A rejected action is a failed step; the time is when the action completed.
     transition: (result) => {
       if (!result.ok) {
-        return {
-          state: { ...state, controlState: 'HEARTBEAT' },
-          event: [{ type: 'viewFailed', error: result.error.message }],
-          wait: 0,
-        };
+        return transitionTo(state, 'HEARTBEAT', {}, [
+          { type: 'viewFailed', error: result.error.message },
+        ]);
       }
       const { completedAt: at, value } = result;
       const peers = nextPeers(state.peers, value.docs, value.wall, at, config);
-      return {
-        state: { ...state, controlState: 'HEARTBEAT', viewReadAt: at, peers },
-        event: [{ type: 'viewRead' }],
-        wait: 0,
-      };
+      return transitionTo(state, 'HEARTBEAT', { viewReadAt: at, peers }, [{ type: 'viewRead' }]);
     },
   }),
 
   /** In HEARTBEAT, write this node's doc; then VIEW after one interval. */
   HEARTBEAT: (
-    state: StateIn<'HEARTBEAT'>,
+    state: StateOf<Membership, 'HEARTBEAT'>,
     io: MembershipIO,
     { timings }: MembershipConfig
-  ): StepOf<'HEARTBEAT', HeartbeatAcked> => ({
+  ): StepOf<Membership, 'HEARTBEAT', HeartbeatAcked> => ({
     action: () => io.heartbeat(state.viewReadAt !== undefined),
     transition: (result) => {
       const wait = timings.heartbeatInterval;
       if (!result.ok) {
-        return {
-          state: { ...state, controlState: 'VIEW' },
-          event: [{ type: 'heartbeatFailed', error: result.error.message }],
-          wait,
-        };
+        const failed = { type: 'heartbeatFailed', error: result.error.message } as const;
+        return transitionTo(state, 'VIEW', {}, [failed], wait);
       }
       const { completedAt: at, value } = result;
       // Regaining liveness is a re-join: wait again so peers' fresh heartbeats show up first.
       const joined = selfAlive(state, at, timings) ? state.joinAckAt : undefined;
       const joinAckAt = joined ?? (value.advertised ? at : undefined);
-      return {
-        state: { ...state, controlState: 'VIEW', lastAckAt: at, joinAckAt },
-        event: [{ type: 'heartbeatAcked' }],
-        wait,
-      };
+      const acked = [{ type: 'heartbeatAcked' } as const];
+      return transitionTo(state, 'VIEW', { lastAckAt: at, joinAckAt }, acked, wait);
     },
   }),
 } as const satisfies Record<StateName, unknown>;
@@ -230,13 +217,13 @@ export const membershipStep = (
   state: MembershipState,
   io: MembershipIO,
   config: MembershipConfig
-): StepOf<StateName, MembershipResult> =>
+): StepOf<Membership, StateName, MembershipResult> =>
   (
     STEPS[state.controlState] as unknown as (
       state: MembershipState,
       io: MembershipIO,
       config: MembershipConfig
-    ) => StepOf<StateName, MembershipResult>
+    ) => StepOf<Membership, StateName, MembershipResult>
   )(state, io, config);
 
 export const membershipMachine = (
