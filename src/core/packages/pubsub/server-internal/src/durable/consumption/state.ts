@@ -52,9 +52,15 @@ export type ConsumerStatus =
 export type StatusName = ConsumerStatus['type'];
 export type StatusOf<T extends StatusName> = Extract<ConsumerStatus, { type: T }>;
 
+/** A position in an events index. */
+export interface Position {
+  readonly indexUuid: string;
+  readonly position: number;
+}
+
 export interface ConsumerRecord {
   /** Handled or scanned through, in memory, in this events index. */
-  readonly scan?: { readonly indexUuid: string; readonly position: number };
+  readonly scan?: Position;
   /**
    * Cluster scope: the saved position as this node last read or wrote it, and when it last
    * wrote it.

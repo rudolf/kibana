@@ -9,7 +9,6 @@
 
 import { backoffDelay, PAGE_SIZE, type DurableTimings } from '../constants';
 import type { StoredEvent } from '../event_store';
-import type { CursorDoc } from '../state_store';
 import type {
   CommitCandidate,
   ConsumerInfo,
@@ -20,6 +19,7 @@ import type {
   CursorWrite,
   Failure,
   Outcome,
+  Position,
   Reads,
   StatusName,
   StatusOf,
@@ -32,8 +32,8 @@ import type {
  * goes through these four functions, applied to every consumer by `foldConsumers`.
  *
  * ```
- * after READ    storage lost                                  → STOPPED
- *               HUNG and its invocation settled               → BACKOFF (then as BACKOFF)
+ * after READ    HUNG and its invocation settled               → BACKOFF (first; then as BACKOFF)
+ *               storage lost                                  → STOPPED
  *               not admitted / BACKOFF not passed / HUNG      → unchanged
  *               saved position missing / of another index     → STOPPED
  *               saved > checkpoint                            → AHEAD; past failoverGrace → STOPPED
@@ -95,33 +95,29 @@ export const initialRecord = (now: number, scan?: ConsumerRecord['scan']): Consu
   status: { type: 'READY' },
 });
 
+/** A HUNG consumer whose invocation has settled waits out the rest of its backoff. */
+const settle = (record: ConsumerRecord, settled: boolean): ConsumerRecord =>
+  settled && isIn(record, 'HUNG')
+    ? to(record, { type: 'BACKOFF', until: record.status.until })
+    : record;
+
 /**
  * Whether a consumer may read at `at` (`Handoff.tla`: Admitted, at READ): admitted (node scope
- * always, cluster scope by membership), not stopped, past any backoff, and not hung unless its
- * invocation has settled.
+ * always, cluster scope by membership), READY, AHEAD, or past its backoff. A STOPPED or HUNG
+ * consumer may not.
  */
 const mayRead = (
   info: ConsumerInfo,
   { status }: ConsumerRecord,
   admitted: boolean,
-  settled: boolean,
   at: number
-): boolean => {
-  if (info.cluster && !admitted) return false;
-  switch (status.type) {
-    case 'READY':
-    case 'AHEAD':
-      return true;
-    case 'BACKOFF':
-      return status.until <= at;
-    case 'HUNG':
-      return settled && status.until <= at;
-    case 'STOPPED':
-      return false;
-  }
-};
+): boolean =>
+  (!info.cluster || admitted) &&
+  (status.type === 'READY' ||
+    status.type === 'AHEAD' ||
+    (status.type === 'BACKOFF' && status.until <= at));
 
-/** The consumer ids READ fetches cursors for: the rule `afterRead` applies. */
+/** The consumer ids READ fetches cursors for: the rule `afterRead` applies, after settling. */
 export const readableIds = (
   consumers: Consumers,
   config: ConsumptionConfig,
@@ -131,7 +127,8 @@ export const readableIds = (
 ): string[] =>
   [...consumers].flatMap(([id, record]) => {
     const info = config.keys.get(id);
-    return info && mayRead(info, record, admitted.has(id), settled.has(id), at) ? [id] : [];
+    const readable = info && mayRead(info, settle(record, settled.has(id)), admitted.has(id), at);
+    return readable ? [id] : [];
   });
 
 /** Failing or hung without progress for the warning interval (again after each interval). */
@@ -142,16 +139,17 @@ const isStuck = (record: ConsumerRecord, now: number, timings: DurableTimings): 
 };
 
 /**
- * The position READ validates. Cluster scope: the cursor document. Node scope has none: its
- * scan position, in memory, stands in for it (and is lost with the process).
+ * The saved position READ validates. Cluster scope: its cursor document. Node scope saves
+ * nothing: its scan position, in memory, is all there is (and is lost with the process).
  */
-const savedCursor = (
+const savedPosition = (
   { id, cluster }: ConsumerInfo,
   { scan }: ConsumerRecord,
   cursors: Reads['cursors']
-): CursorDoc | undefined => {
-  if (cluster) return cursors.get(id);
-  return scan && { type: 'cursor', index_uuid: scan.indexUuid, seq_no: scan.position };
+): Position | undefined => {
+  if (!cluster) return scan;
+  const cursor = cursors.get(id);
+  return cursor && { indexUuid: cursor.index_uuid, position: cursor.seq_no };
 };
 
 /** A stopped consumer's scan is no longer justified: it is never written. */
@@ -191,38 +189,36 @@ export const afterRead = (
     events.push({ type: 'consumerStuck', id: info.id });
     record = { ...record, warnedAt: now };
   }
+  record = settle(record, settled);
 
   // STOPPED is final.
   if (!isIn(record, 'READY', 'AHEAD', 'BACKOFF', 'HUNG')) return { record, events };
   if (storageLost !== undefined) return stop(record, info.id, storageLost, events);
-  if (isIn(record, 'HUNG') && settled) {
-    record = to(record, { type: 'BACKOFF', until: record.status.until });
-  }
   if (
     !reads ||
     !isIn(record, 'READY', 'AHEAD', 'BACKOFF') ||
-    !mayRead(info, record, admitted, settled, at)
+    !mayRead(info, record, admitted, at)
   ) {
     return { record, events };
   }
 
-  const cursor = savedCursor(info, record, reads.cursors);
-  if (!cursor) {
+  const saved = savedPosition(info, record, reads.cursors);
+  if (!saved) {
     return stop(record, info.id, 'its position is missing from the state index', events);
   }
-  if (cursor.index_uuid !== reads.indexUuid) {
-    const reason = `its position belongs to events index ${cursor.index_uuid}, not the current ${reads.indexUuid}`;
+  if (saved.indexUuid !== reads.indexUuid) {
+    const reason = `its position belongs to events index ${saved.indexUuid}, not the current ${reads.indexUuid}`;
     return stop(record, info.id, reason, events);
   }
 
   const { scan } = record;
   const read = info.cluster
-    ? { ...record, knownSavedPosition: Math.max(record.knownSavedPosition, cursor.seq_no) }
+    ? { ...record, knownSavedPosition: Math.max(record.knownSavedPosition, saved.position) }
     : record;
 
   // Trust the scan position only within this events index and at or below the checkpoint.
   const scanned = scan?.indexUuid === reads.indexUuid && scan.position <= reads.checkpoint;
-  const position = Math.max(cursor.seq_no, scanned ? scan.position : -1);
+  const position = Math.max(saved.position, scanned ? scan.position : -1);
 
   if (position > reads.checkpoint) {
     // A primary failover can briefly report a lower checkpoint; longer means lost writes.
