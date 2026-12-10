@@ -22,7 +22,7 @@ import {
   type DurableTimings,
   type TimingKnobs,
 } from './constants';
-import { deliverLimits } from './consumption';
+import { deliverLimits } from './consumption/actions/deliver';
 import {
   initialMembership,
   membershipModel,

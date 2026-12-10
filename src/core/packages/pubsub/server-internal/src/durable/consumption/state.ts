@@ -7,15 +7,24 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import type { Action, Step } from '@kbn/core-base-server-internal';
 import type { PubSubHistoryLost } from '@kbn/core-pubsub-server';
 import type { DurableTimings } from '../constants';
 import type { StoredEvent } from '../event_store';
 import type { CursorDoc } from '../state_store';
+import type * as COMMIT from './steps/commit';
+import type * as DELIVER from './steps/deliver';
+import type * as DONE from './steps/done';
+import type * as FINAL_COMMIT from './steps/final_commit';
+import type * as READ from './steps/read';
+import type * as SEARCH from './steps/search';
+import type * as WAIT from './steps/wait';
+import type { Result } from './io';
+import type { SuccessorsOf } from './successors';
 
 /**
- * State types of the node's consumption machine (§14): one flat type per control state carrying
- * only the data whose invariant holds there, plus the per-consumer record and named action
- * outcomes.
+ * The data of the node's consumption machine (§14): the control states (one per file in
+ * `steps/`), the per-consumer record, and the events the machine emits.
  *
  * Vocabulary, shared with `DurableLog.tla` and `Handoff.tla`: `indexUuid` is the events index
  * UUID; the `checkpoint` bounds every read; the `retentionFence` is the position at or below
@@ -27,27 +36,21 @@ import type { CursorDoc } from '../state_store';
  * with and is all there is: it is validated like a cursor, never written, and gone with the
  * process.
  */
+
+/** A consumer's status across cycles; its transitions are `STATUS_SUCCESSORS` in `consumer.ts`. */
 export type ConsumerStatus =
+  /** May read and be given work. */
   | { readonly type: 'READY' }
   /** The saved position is above the checkpoint (a primary failover), since `since`. */
   | { readonly type: 'AHEAD'; readonly since: number }
-  /** History loss detected by SEARCH, to be reported in DELIVER. */
-  | { readonly type: 'LOSING'; readonly indexUuid: string; readonly lost: PubSubHistoryLost }
-  /** Events found by SEARCH, to be delivered in DELIVER. */
-  | {
-      readonly type: 'DELIVERING';
-      readonly indexUuid: string;
-      readonly events: readonly [StoredEvent, ...StoredEvent[]];
-      /** Attempt of the head event (1 on its first try). */
-      readonly attempt: number;
-      /** Position reached once every event is handled (the checkpoint, for a short page). */
-      readonly scannedTo: number;
-    }
   /** Retry the head after `until`. */
   | { readonly type: 'BACKOFF'; readonly until: number }
   /** A timed-out invocation has not settled since `since`; then BACKOFF until `until`. */
   | { readonly type: 'HUNG'; readonly since: number; readonly until: number }
   | { readonly type: 'STOPPED'; readonly reason: string };
+
+export type StatusName = ConsumerStatus['type'];
+export type StatusOf<T extends StatusName> = Extract<ConsumerStatus, { type: T }>;
 
 export interface ConsumerRecord {
   /** Handled or scanned through, in memory, in this events index. */
@@ -91,6 +94,7 @@ export interface ConsumptionConfig {
   readonly timings: DurableTimings;
 }
 
+/** One consumer's DELIVER work: events found by SEARCH, or a history loss to report. */
 export type Work =
   | {
       readonly kind: 'events';
@@ -121,10 +125,6 @@ export interface Reads {
   readonly indexUuid: string;
   readonly cursors: ReadonlyMap<string, CursorDoc>;
 }
-
-export type SearchItem =
-  | { readonly ok: true; readonly events: readonly StoredEvent[] }
-  | { readonly ok: false; readonly error: string };
 
 export interface Failure {
   readonly what: string;
@@ -172,135 +172,62 @@ export interface CursorWrite {
 }
 
 /*
- * Control states: one interface per control state carrying only the data valid there.
+ * Control states.
  */
 
-interface CycleState {
+export type ConsumptionState =
+  | WAIT.State
+  | READ.State
+  | SEARCH.State
+  | DELIVER.State
+  | COMMIT.State
+  | FINAL_COMMIT.State
+  | DONE.State;
+
+export type StateName = ConsumptionState['controlState'];
+export type NonTerminalState = Exclude<ConsumptionState, DONE.State>;
+export type StateOf<TName extends StateName> = Extract<ConsumptionState, { controlState: TName }>;
+
+/** What every control state of a running cycle carries. */
+export interface Cycle {
   readonly consumers: Consumers;
   /** Consecutive failed cycles, for backpressure. */
   readonly errors: number;
 }
 
-/** Sleep `pause`, then wait up to `idle` for a wake (none when more work is known). */
-export interface WaitState extends CycleState {
-  readonly controlState: 'WAIT';
-  readonly pause: number;
-  readonly idle: number;
-}
-
-export interface ReadState extends CycleState {
-  readonly controlState: 'READ';
-}
-
-export interface SearchState extends CycleState {
-  readonly controlState: 'SEARCH';
-  readonly reads: Reads;
-  readonly groups: readonly Group[];
-}
-
-export interface DeliverState extends CycleState {
-  readonly controlState: 'DELIVER';
-  readonly work: readonly Work[];
-  /** More work is known (a full page): skip waiting for a wake after COMMIT. */
-  readonly more: boolean;
-}
-
-export interface CommitState extends CycleState {
-  readonly controlState: 'COMMIT';
-  /** More work is known: skip waiting for a wake. */
-  readonly more: boolean;
-}
-
-/** Shutdown: store every candidate, report anything left unsaved, then DONE. */
-export interface FinalCommitState {
-  readonly controlState: 'FINAL_COMMIT';
-  readonly consumers: Consumers;
-}
-
-export interface DoneState {
-  readonly controlState: 'DONE';
-  readonly consumers: Consumers;
-}
-
-export type ConsumptionState =
-  | WaitState
-  | ReadState
-  | SearchState
-  | DeliverState
-  | CommitState
-  | FinalCommitState
-  | DoneState;
-
-export type ConsumptionControlState = ConsumptionState['controlState'];
-export type ConsumptionActionState = Exclude<ConsumptionControlState, 'DONE'>;
-
-/*
- * Named outcomes per action, plus the boundary facts attached by the action wrapper.
+/**
+ * Builds the next state from what it carries over (`carry`) and what it adds (`extras`): every
+ * field of the target that `carry` lacks is required, so no field is forgotten or left over.
  */
+export const transitionTo = <TCarry extends object, TTo extends StateName>(
+  carry: TCarry,
+  controlState: TTo,
+  extras: Omit<StateOf<TTo>, keyof TCarry | 'controlState'>
+): StateOf<TTo> => ({ ...carry, controlState, ...extras } as unknown as StateOf<TTo>);
 
-export interface ActionFacts {
-  /** The node is shutting down. */
-  readonly stopping: boolean;
-  /** A random sample in [0, 1) for backoff jitter, drawn at the action boundary. */
-  readonly sample: number;
+/** A transition out of `TName`, to a state in its row of `SUCCESSORS` (the driver's step). */
+export type Transition<TName extends StateName> = Step<
+  StateOf<SuccessorsOf<TName>>,
+  readonly ConsumptionEvent[]
+>;
+
+/**
+ * One control state's step (Lamport's ⟨s, α, t⟩): the action α to run in state s, and the pure
+ * transition from its result (and the time it completed) to t.
+ */
+export interface StepOf<TName extends StateName, TOutcome> {
+  readonly action: Action<Result<TOutcome>>;
+  readonly transition: (result: Result<TOutcome>, now: number) => Transition<TName>;
 }
 
-export type WaitOutcome =
-  | { readonly type: 'woken' }
-  | { readonly type: 'retryable'; readonly error: string };
-
-export type ReadOutcome =
-  | {
-      readonly type: 'read';
-      /** Cluster-scope keys this node is admitted for now. */
-      readonly admitted: ReadonlySet<string>;
-      /** HUNG keys whose invocation has settled. */
-      readonly settled: ReadonlySet<string>;
-      /** Monotonic time admission was decided at. */
-      readonly at: number;
-      /** Absent when no key could read. */
-      readonly reads?: Reads;
-    }
-  | { readonly type: 'storage_lost'; readonly reason: string }
-  | { readonly type: 'retryable'; readonly error: string };
-
-export type SearchOutcome =
-  | {
-      readonly type: 'searched';
-      readonly items: readonly SearchItem[];
-      readonly retentionFence: number;
-    }
-  | { readonly type: 'index_replaced' }
-  | { readonly type: 'retryable'; readonly error: string };
-
-export type DeliverOutcome =
-  | {
-      readonly type: 'delivered';
-      readonly outcomes: readonly Outcome[];
-      readonly duration: number;
-      readonly slowest?: string;
-    }
-  | { readonly type: 'retryable'; readonly error: string };
-
-export type CommitOutcome =
-  | {
-      readonly type: 'committed';
-      readonly writes: readonly CursorWrite[];
-      readonly duration: number;
-    }
-  | { readonly type: 'retryable'; readonly error: string };
-
-export type ConsumptionOutcome =
-  | WaitOutcome
-  | ReadOutcome
-  | SearchOutcome
-  | DeliverOutcome
-  | CommitOutcome;
-
-export type ConsumptionResult = ActionFacts & ConsumptionOutcome;
+/** The consumption machine acts in its actions (WAIT sleeps): a transition never waits. */
+export const go = <S extends ConsumptionState>(
+  state: S,
+  events: readonly ConsumptionEvent[] = []
+): Step<S, readonly ConsumptionEvent[]> => ({ state, event: events, wait: 0 });
 
 /*
- * Typed events emitted by the model (Lamport's augmented state), for logging and tests.
+ * Typed events emitted by the transitions (Lamport's augmented state), for logging and tests.
  */
 
 export interface ConsumerFailure extends Failure {

@@ -10,7 +10,8 @@
 import type { InitialEvent } from '@kbn/core-base-server-internal';
 import type { Logger } from '@kbn/logging';
 import { SLOW_COMMIT_WARNING, SLOW_DELIVER_WARNING } from './constants';
-import type { ConsumptionEvent, KeySpec } from './consumption';
+import type { KeySpec } from './consumption/actions/deliver';
+import type { ConsumptionEvent } from './consumption/state';
 import type { MembershipEvent } from './membership';
 import type { StartupEvent } from './startup';
 

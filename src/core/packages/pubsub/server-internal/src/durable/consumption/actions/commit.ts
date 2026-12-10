@@ -8,16 +8,10 @@
  */
 
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
-import { errorMessage } from '../../constants';
 import { advanceCursors } from '../../state_store';
 import { planCommit } from '../consumer';
-import type {
-  CommitCandidate,
-  CommitOutcome,
-  Consumers,
-  ConsumptionConfig,
-  CursorWrite,
-} from '../state';
+import type { CommitOutcome } from '../io';
+import type { CommitCandidate, Consumers, ConsumptionConfig, CursorWrite } from '../state';
 
 export interface CommitActionDeps {
   readonly client: ElasticsearchClient;
@@ -44,20 +38,15 @@ export const submitPositions = async (
 
 /**
  * COMMIT (`DurableLog.tla`: COMMITSubmit, COMMITSkip): writes due cluster-scope candidates in
- * one bulk request and returns each write's acknowledged outcome, or `retryable` if the request
- * failed.
+ * one bulk request and returns each write's acknowledged outcome.
  */
 export const commitAction = async (
   { client, config, now }: CommitActionDeps,
   consumers: Consumers,
   final: boolean
 ): Promise<CommitOutcome> => {
-  try {
-    const started = now();
-    const candidates = planCommit(consumers, config, started, final);
-    const writes = candidates.length > 0 ? await submitPositions(client, candidates) : [];
-    return { type: 'committed', writes, duration: now() - started };
-  } catch (error) {
-    return { type: 'retryable', error: errorMessage(error) };
-  }
+  const started = now();
+  const candidates = planCommit(consumers, config, started, final);
+  const writes = candidates.length > 0 ? await submitPositions(client, candidates) : [];
+  return { type: 'committed', writes, duration: now() - started };
 };

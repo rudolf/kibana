@@ -26,16 +26,15 @@ import {
 } from './constants';
 import { runCleanup } from './cleanup';
 import {
-  consumptionActions,
-  consumptionMachine,
   deliver,
   deliverLimits,
-  initialRecord,
-  type ConsumerInfo,
-  type Consumers,
   type DeliveryHandler,
   type KeySpec,
-} from './consumption';
+} from './consumption/actions/deliver';
+import { initialRecord } from './consumption/consumer';
+import { consumptionIO } from './consumption/io';
+import { consumptionMachine } from './consumption/machine';
+import type { ConsumerInfo, Consumers } from './consumption/state';
 import { storeEvent, type PublishInput } from './event_store';
 import { readCheckpoint } from './indices';
 import { settlements } from './invoke';
@@ -52,7 +51,7 @@ import { pollDelay, repeat } from './repeat';
 import { startupActions, startupMachine, type StartPosition, type StartupState } from './startup';
 import { WakeSignal } from './wake_signal';
 
-export type { DeliveryHandler } from './consumption';
+export type { DeliveryHandler } from './consumption/actions/deliver';
 
 export interface DurableSubscription {
   readonly topic: string;
@@ -228,7 +227,7 @@ export class DurableRuntime {
       abandon: this.abandon.signal,
       onHung: this.settlements.track,
     };
-    const actions = consumptionActions({
+    const io = consumptionIO({
       client,
       config,
       wake: this.wake,
@@ -250,7 +249,7 @@ export class DurableRuntime {
     );
     this.loop = this.drive(
       'consumption',
-      consumptionMachine(actions, config, this.consumers),
+      consumptionMachine(io, config, this.consumers),
       (step) => {
         this.consumers = step.state.consumers;
       }

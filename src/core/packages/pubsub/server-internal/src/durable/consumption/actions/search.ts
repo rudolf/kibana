@@ -12,11 +12,12 @@ import type {
   MsearchResponseItem,
   SearchSearchRequestBody,
 } from '@elastic/elasticsearch/lib/api/types';
-import { errorMessage, EVENTS_INDEX, PAGE_SIZE } from '../../constants';
+import { EVENTS_INDEX, PAGE_SIZE } from '../../constants';
 import { toStoredEvent, type EventDoc } from '../../event_store';
 import { readEventsIndex, StorageLost } from '../../indices';
 import { readFence } from '../../state_store';
-import type { Group, Reads, SearchItem, SearchOutcome } from '../state';
+import type { SearchItem, SearchOutcome } from '../io';
+import type { Group, Reads } from '../state';
 
 const EVENT_FIELDS = ['topic', 'publisher', 'event_id', 'accepted_at', 'data_json'];
 
@@ -64,33 +65,29 @@ export const searchAction = async (
   { checkpoint, indexUuid }: Reads,
   groups: readonly Group[]
 ): Promise<SearchOutcome> => {
-  try {
-    const searches = groups.flatMap(({ keys, from }) => [
-      // `wait_for_checkpoints` is only read from msearch headers; the client types omit it.
-      {
-        index: EVENTS_INDEX,
-        wait_for_checkpoints: [checkpoint],
-        wait_for_checkpoints_timeout: '10s',
-        allow_partial_search_results: false,
-      },
-      searchBody([...new Set(keys.map(({ topic }) => topic))], from, checkpoint),
-    ]);
-    const response = await client.fleet.msearch<EventDoc>({ index: EVENTS_INDEX, searches });
-    // ES answers with `responses` like `_msearch`; the client types call it `docs`.
-    const rawItems =
-      (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ?? response.docs;
-    // Bracket: the pages belong to this events index, and cleanup raises the fence before
-    // deleting, so any deletion that could affect the search is visible in the fence read now.
-    const [indexUuidAfter, retentionFence] = await Promise.all([
-      readEventsIndex(client).then(({ uuid }) => uuid, noEventsIndex),
-      readFence(client, indexUuid),
-    ]);
-    if (indexUuidAfter !== indexUuid) {
-      return { type: 'index_replaced' };
-    }
-    const items = groups.map((_, i) => itemOf(rawItems[i]));
-    return { type: 'searched', items, retentionFence };
-  } catch (error) {
-    return { type: 'retryable', error: errorMessage(error) };
+  const searches = groups.flatMap(({ keys, from }) => [
+    // `wait_for_checkpoints` is only read from msearch headers; the client types omit it.
+    {
+      index: EVENTS_INDEX,
+      wait_for_checkpoints: [checkpoint],
+      wait_for_checkpoints_timeout: '10s',
+      allow_partial_search_results: false,
+    },
+    searchBody([...new Set(keys.map(({ topic }) => topic))], from, checkpoint),
+  ]);
+  const response = await client.fleet.msearch<EventDoc>({ index: EVENTS_INDEX, searches });
+  // ES answers with `responses` like `_msearch`; the client types call it `docs`.
+  const rawItems =
+    (response as { responses?: Array<MsearchResponseItem<EventDoc>> }).responses ?? response.docs;
+  // Bracket: the pages belong to this events index, and cleanup raises the fence before
+  // deleting, so any deletion that could affect the search is visible in the fence read now.
+  const [indexUuidAfter, retentionFence] = await Promise.all([
+    readEventsIndex(client).then(({ uuid }) => uuid, noEventsIndex),
+    readFence(client, indexUuid),
+  ]);
+  if (indexUuidAfter !== indexUuid) {
+    return { type: 'index_replaced' };
   }
+  const items = groups.map((_, i) => itemOf(rawItems[i]));
+  return { type: 'searched', items, retentionFence };
 };

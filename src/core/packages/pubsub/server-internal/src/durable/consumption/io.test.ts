@@ -9,9 +9,9 @@
 
 import { errors } from '@elastic/elasticsearch';
 import { elasticsearchClientMock } from '@kbn/core-elasticsearch-client-server-mocks';
-import { WakeSignal } from '../../wake_signal';
-import { C, config, N, OWNED, record, scanAt } from '../test_helpers';
-import { consumptionActions } from '.';
+import { WakeSignal } from '../wake_signal';
+import { consumptionIO, withFacts } from './io';
+import { C, config, N, OWNED, record, scanAt } from './test_helpers';
 
 const responseError = (statusCode: number, type: string) =>
   new errors.ResponseError(
@@ -39,7 +39,7 @@ const setup = () => {
     _source: { type: 'fence', seq_no: 2 },
   } as never);
   let now = 0;
-  const actions = consumptionActions({
+  const io = consumptionIO({
     client,
     config,
     wake: new WakeSignal(),
@@ -55,13 +55,13 @@ const setup = () => {
     [C, record({ scan: scanAt(9), dirty: 'handled' })],
     [N, record({ scan: scanAt(5) })],
   ]);
-  return { client, actions, consumers };
+  return { client, io, consumers };
 };
 
-describe('consumptionActions.read', () => {
+describe('consumptionIO.read', () => {
   it('samples the checkpoint first, then the events index UUID, then cursors (no fence read)', async () => {
-    const { client, actions, consumers } = setup();
-    expect(await actions.read(consumers)()).toMatchObject({
+    const { client, io, consumers } = setup();
+    expect(await io.read(consumers)).toMatchObject({
       type: 'read',
       admitted: OWNED,
       reads: { checkpoint: 10, indexUuid: 'u1' },
@@ -73,51 +73,51 @@ describe('consumptionActions.read', () => {
     expect(client.get).not.toHaveBeenCalled();
   });
 
-  it('reports storage_lost instead of retryable when the events index is gone', async () => {
-    const { client, actions, consumers } = setup();
+  it('reports storage_lost, not retryable, when the events index is gone', async () => {
+    const { client, io, consumers } = setup();
     client.indices.getSettings.mockRejectedValue(responseError(404, 'index_not_found_exception'));
-    expect(await actions.read(consumers)()).toMatchObject({
+    expect(await io.read(consumers)).toMatchObject({
       type: 'storage_lost',
       reason: 'index ".kibana_pubsub_events" is missing',
     });
     client.fleet.globalCheckpoints.mockRejectedValue(
       responseError(404, 'index_not_found_exception')
     );
-    expect(await actions.read(consumers)()).toMatchObject({
+    expect(await io.read(consumers)).toMatchObject({
       type: 'storage_lost',
       reason: expect.any(String),
     });
   });
 
   it('reports storage_lost when the events alias resolves to several indices', async () => {
-    const { client, actions, consumers } = setup();
+    const { client, io, consumers } = setup();
     const entry = { settings: { 'index.uuid': 'u1', 'index.number_of_shards': '1' } };
     client.indices.getSettings.mockResolvedValue({ a: entry, b: entry } as never);
-    expect(await actions.read(consumers)()).toMatchObject({
+    expect(await io.read(consumers)).toMatchObject({
       type: 'storage_lost',
       reason: '".kibana_pubsub_events" must resolve to exactly one index, not to a, b',
     });
   });
 
   it('reports storage_lost when the state index is gone', async () => {
-    const { client, actions, consumers } = setup();
+    const { client, io, consumers } = setup();
     const error = { type: 'index_not_found_exception', reason: 'no such index' };
     client.mget.mockResolvedValue({ docs: [{ error }, { error }, { error }] } as never);
-    expect(await actions.read(consumers)()).toMatchObject({
+    expect(await io.read(consumers)).toMatchObject({
       type: 'storage_lost',
       reason: expect.stringMatching(/no such index/),
     });
   });
 
   it('reports retryable when Elasticsearch is unavailable', async () => {
-    const { client, actions, consumers } = setup();
+    const { client, io, consumers } = setup();
     client.fleet.globalCheckpoints.mockRejectedValue(responseError(503, 'unavailable'));
-    expect(await actions.read(consumers)()).toMatchObject({ type: 'retryable' });
+    expect(await io.read(consumers)).toMatchObject({ type: 'retryable' });
   });
 
   it('reads cursors for cluster-scope keys only, and skips mget when only node scope is readable', async () => {
-    const { client, actions, consumers } = setup();
-    const result = await actions.read(consumers)();
+    const { client, io, consumers } = setup();
+    const result = await io.read(consumers);
     expect(client.mget).toHaveBeenCalledWith({
       index: '.kibana_pubsub_state',
       ids: [`cursor:${C}`],
@@ -126,20 +126,20 @@ describe('consumptionActions.read', () => {
 
     client.mget.mockClear();
     const nodeOnly = new Map([[N, record({ scan: scanAt(5) })]]);
-    expect(await actions.read(nodeOnly)()).toMatchObject({
+    expect(await io.read(nodeOnly)).toMatchObject({
       reads: { checkpoint: 10, indexUuid: 'u1', cursors: new Map() },
     });
     expect(client.mget).not.toHaveBeenCalled();
   });
 });
 
-describe('consumptionActions.search', () => {
+describe('consumptionIO.search', () => {
   const sampleReads = { checkpoint: 10, indexUuid: 'u1', cursors: new Map() };
   const groups = [{ from: 4, keys: [{ id: C, topic: 'orders' }] }];
 
   it('searches, then reads the events index UUID and the fence after the search', async () => {
-    const { client, actions } = setup();
-    const result = await actions.search(sampleReads, groups)();
+    const { client, io } = setup();
+    const result = await io.search(sampleReads, groups);
     expect(result).toMatchObject({ type: 'searched', retentionFence: 2 });
     expect(client.get).toHaveBeenCalledWith(
       { index: '.kibana_pubsub_state', id: 'fence:u1' },
@@ -154,32 +154,32 @@ describe('consumptionActions.search', () => {
   });
 
   it('reports index_replaced when the events index UUID changed or disappeared after the search', async () => {
-    const { client, actions } = setup();
+    const { client, io } = setup();
     client.indices.getSettings.mockResolvedValue({
       '.kibana_pubsub_events_001': {
         settings: { 'index.uuid': 'u2', 'index.number_of_shards': '1' },
       },
     } as never);
-    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'index_replaced' });
+    expect(await io.search(sampleReads, groups)).toMatchObject({ type: 'index_replaced' });
 
     client.indices.getSettings.mockRejectedValue(responseError(404, 'index_not_found_exception'));
-    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'index_replaced' });
+    expect(await io.search(sampleReads, groups)).toMatchObject({ type: 'index_replaced' });
   });
 
   it('reports retryable when msearch fails', async () => {
-    const { client, actions } = setup();
+    const { client, io } = setup();
     client.fleet.msearch.mockRejectedValue(responseError(503, 'unavailable'));
-    expect(await actions.search(sampleReads, groups)()).toMatchObject({ type: 'retryable' });
+    expect(await io.search(sampleReads, groups)).toMatchObject({ type: 'retryable' });
   });
 });
 
-describe('consumptionActions.commit', () => {
+describe('consumptionIO.commit', () => {
   it('submits due candidates and resolves with each write and duration', async () => {
-    const { client, actions, consumers } = setup();
+    const { client, io, consumers } = setup();
     client.bulk.mockResolvedValue({
       items: [{ update: { status: 200, result: 'noop' } }],
     } as never);
-    expect(await actions.commit(consumers, false)()).toMatchObject({
+    expect(await io.commit(consumers, false)).toMatchObject({
       type: 'committed',
       writes: [{ id: C, position: 9, outcome: 'noop' }],
       duration: 700,
@@ -188,8 +188,8 @@ describe('consumptionActions.commit', () => {
   });
 
   it('writes nothing when nothing is due', async () => {
-    const { client, actions } = setup();
-    expect(await actions.commit(new Map([[N, record()]]), false)()).toMatchObject({
+    const { client, io } = setup();
+    expect(await io.commit(new Map([[N, record()]]), false)).toMatchObject({
       type: 'committed',
       writes: [],
     });
@@ -197,8 +197,26 @@ describe('consumptionActions.commit', () => {
   });
 
   it('reports retryable when bulk fails', async () => {
-    const { client, actions, consumers } = setup();
+    const { client, io, consumers } = setup();
     client.bulk.mockRejectedValue(responseError(503, 'unavailable'));
-    expect(await actions.commit(consumers, false)()).toMatchObject({ type: 'retryable' });
+    expect(await io.commit(consumers, false)).toMatchObject({ type: 'retryable' });
+  });
+});
+
+describe('withFacts', () => {
+  it('turns any thrown error into retryable, and adds the facts sampled after the action', async () => {
+    const stop = new AbortController();
+    const guard = withFacts(stop.signal, () => 0.25);
+    expect(await guard(async () => ({ type: 'woken' } as const))).toEqual({
+      type: 'woken',
+      stopping: false,
+      sample: 0.25,
+    });
+    stop.abort();
+    expect(
+      await guard(async () => {
+        throw new Error('boom');
+      })
+    ).toEqual({ type: 'retryable', error: 'boom', stopping: true, sample: 0.25 });
   });
 });

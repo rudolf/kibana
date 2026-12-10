@@ -11,22 +11,18 @@ import { run, type Step } from '@kbn/core-base-server-internal';
 import { loggerMock } from '@kbn/logging-mocks';
 import { runCleanup } from './cleanup';
 import { PAGE_SIZE } from './constants';
+import { submitPositions } from './consumption/actions/commit';
 import {
-  consumptionMachine,
   deliver,
   deliverLimits,
-  initialRecord,
-  planCommit,
-  readableIds,
-  submitPositions,
-  withFacts,
-  type ConsumerRecord,
-  type ConsumptionActions,
-  type ConsumptionEvent,
-  type ConsumptionState,
   type DeliveryHandler,
   type KeySpec,
-} from './consumption';
+} from './consumption/actions/deliver';
+import { initialRecord, planCommit, readableIds } from './consumption/consumer';
+import { assertInvariants } from './consumption/invariants';
+import { withFacts, type ConsumptionIO } from './consumption/io';
+import { consumptionMachine } from './consumption/machine';
+import type { ConsumerRecord, ConsumptionEvent, ConsumptionState } from './consumption/state';
 import { C, config, N, timings } from './consumption/test_helpers';
 import { settlements } from './invoke';
 import { scheduler } from './scheduler_test_helpers';
@@ -77,12 +73,12 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
     [N, spec(N, 'node')],
   ]);
   const guard = withFacts(stop.signal, () => 0.5);
-  const actions: ConsumptionActions = {
+  const io: ConsumptionIO = {
     wait: (pause, idle) =>
       guard(async () => {
         await time.sleep(pause, stop.signal);
         if (idle > 0) await wake.wait(idle, time.sleep, stop.signal);
-        return { type: 'woken' };
+        return { type: 'woken' } as const;
       }),
     read: (keys) =>
       guard(async () => {
@@ -109,18 +105,18 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
           throw new Error('search failed');
         }
         await es.onSearch?.();
-        if (es.uuid !== indexUuid) return { type: 'index_replaced' };
+        if (es.uuid !== indexUuid) return { type: 'index_replaced' } as const;
         const items = groups.map(({ from }) => ({
           ok: true as const,
           events: es.events
             .filter(({ seqNo }) => seqNo > from && seqNo <= checkpoint)
             .slice(0, PAGE_SIZE),
         }));
-        return { type: 'searched', items, retentionFence: fence() };
+        return { type: 'searched', items, retentionFence: fence() } as const;
       }),
     deliver: (work) =>
       guard(async () => ({
-        type: 'delivered',
+        type: 'delivered' as const,
         ...(await deliver(
           {
             logger,
@@ -145,7 +141,7 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
         for (const { id, position, outcome } of writes) {
           if (outcome === 'updated') trace.push(`commit ${id}@${position} at ${time.now()}`);
         }
-        return { type: 'committed', writes, duration: 0 };
+        return { type: 'committed', writes, duration: 0 } as const;
       }),
   };
 
@@ -156,7 +152,11 @@ const simulate = ({ maxConcurrentHandlers = 5 } = {}) => {
   const steps: Array<Step<ConsumptionState, readonly ConsumptionEvent[] | { type: 'initial' }>> =
     [];
   const done = (async () => {
-    for await (const step of run(consumptionMachine(actions, config, keys), time)) {
+    let previous: ConsumptionState | undefined;
+    for await (const step of run(consumptionMachine(io, config, keys), time)) {
+      // Inv, and Inv ∧ Next ⇒ Inv′, on every step the real machine takes.
+      assertInvariants(config, step.state, previous);
+      previous = step.state;
       steps.push(step);
     }
   })();

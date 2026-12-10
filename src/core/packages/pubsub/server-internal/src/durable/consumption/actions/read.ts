@@ -12,7 +12,8 @@ import { errorMessage } from '../../constants';
 import { indexMissing, readCheckpoint, readEventsIndex } from '../../indices';
 import { readCursors } from '../../state_store';
 import { readableIds } from '../consumer';
-import type { Consumers, ConsumptionConfig, ReadOutcome } from '../state';
+import type { ReadOutcome } from '../io';
+import type { Consumers, ConsumptionConfig } from '../state';
 
 export interface ReadActionDeps {
   readonly client: ElasticsearchClient;
@@ -27,8 +28,7 @@ export interface ReadActionDeps {
 /**
  * READ (`DurableLog.tla`: READStart, READCheckpoint, READIdentity, READState): samples admission
  * and settlement facts, then reads the checkpoint, the events index UUID, and cluster-scope
- * cursors (no fence read). Classifies missing storage as `storage_lost` and transient errors as
- * `retryable`.
+ * cursors (no fence read). Missing storage is `storage_lost`; any other error is thrown.
  */
 export const readAction = async (
   { client, config, now, admitted: getAdmitted, settled: getSettled }: ReadActionDeps,
@@ -52,8 +52,8 @@ export const readAction = async (
   } catch (error) {
     // A missing index or an alias that is not one log is not retried: every key stops (§13).
     if (indexMissing(error)) {
-      return { type: 'storage_lost', reason: errorMessage(error) };
+      return { type: 'storage_lost', admitted, settled, at, reason: errorMessage(error) };
     }
-    return { type: 'retryable', error: errorMessage(error) };
+    throw error;
   }
 };

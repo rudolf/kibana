@@ -9,15 +9,20 @@
 
 import { PAGE_SIZE } from '../constants';
 import {
-  consumerAfter,
-  groupByStart,
-  idleFor,
+  afterCommit,
+  afterDeliver,
+  afterRead,
+  afterSearch,
   planCommit,
   readableIds,
-  unfinished,
-  type ConsumerInput,
+  STATUS_SUCCESSORS,
+  type ReadInput,
+  type SearchInput,
 } from './consumer';
 import type { ConsumerInfo, ConsumerRecord, CursorWrite, Outcome } from './state';
+import { idleFor } from './steps/commit';
+import { unfinished } from './steps/deliver';
+import { groupByStart } from './steps/read';
 import {
   C,
   config,
@@ -38,10 +43,7 @@ const NOW = 100_000;
 const failure = { what: 'handling event "e5"', error: 'boom', timedOut: false };
 const timeoutFailure = { what: 'handling event "e5"', error: 'timed out', timedOut: true };
 
-const readInput = (
-  overrides: Partial<Extract<ConsumerInput, { after: 'READ' }>> = {}
-): ConsumerInput => ({
-  after: 'READ',
+const readInput = (overrides: Partial<ReadInput> = {}): ReadInput => ({
   admitted: true,
   settled: false,
   at: NOW,
@@ -50,10 +52,7 @@ const readInput = (
   ...overrides,
 });
 
-const searchInput = (
-  overrides: Partial<Extract<ConsumerInput, { after: 'SEARCH' }>> = {}
-): ConsumerInput => ({
-  after: 'SEARCH',
+const searchInput = (overrides: Partial<SearchInput> = {}): SearchInput => ({
   indexUuid: 'u1',
   checkpoint: 10,
   from: 4,
@@ -62,23 +61,45 @@ const searchInput = (
   ...overrides,
 });
 
-const deliverInput = (outcome: Outcome, sample = 0.5): ConsumerInput => ({
-  after: 'DELIVER',
-  outcome,
-  now: NOW,
-  sample,
-});
-
-const commitInput = (write: CursorWrite): ConsumerInput => ({
-  after: 'COMMIT',
-  write,
-  now: NOW,
+describe('STATUS_SUCCESSORS', () => {
+  it('is the consumer status graph', () => {
+    expect(STATUS_SUCCESSORS).toMatchInlineSnapshot(`
+      Object {
+        "AHEAD": Array [
+          "AHEAD",
+          "READY",
+          "STOPPED",
+        ],
+        "BACKOFF": Array [
+          "BACKOFF",
+          "READY",
+          "AHEAD",
+          "STOPPED",
+        ],
+        "HUNG": Array [
+          "HUNG",
+          "BACKOFF",
+          "STOPPED",
+        ],
+        "READY": Array [
+          "READY",
+          "AHEAD",
+          "BACKOFF",
+          "HUNG",
+          "STOPPED",
+        ],
+        "STOPPED": Array [
+          "STOPPED",
+        ],
+      }
+    `);
+  });
 });
 
 /**
  * Every row of the per-consumer lifecycle table (sam_restructure_plan.md §2.4).
  */
-describe('consumerAfter', () => {
+describe("one consumer's lifecycle", () => {
   describe('after READ', () => {
     const AHEAD_SINCE = 1_000;
 
@@ -87,11 +108,32 @@ describe('consumerAfter', () => {
         string,
         ConsumerInfo,
         ConsumerRecord,
-        ConsumerInput,
+        ReadInput,
         Partial<ConsumerRecord>,
         { behind?: number; events?: unknown[] }
       ]
     >([
+      [
+        'storage lost → STOPPED (drops scan and dirty)',
+        cluster,
+        record({
+          scan: scanAt(9),
+          dirty: 'handled',
+          status: { type: 'BACKOFF', until: NOW + 1 },
+          attempts: 1,
+        }),
+        readInput({ reads: undefined, storageLost: 'gone' }),
+        { status: { type: 'STOPPED', reason: 'gone' }, scan: undefined, dirty: undefined },
+        { behind: undefined, events: [{ type: 'consumerStopped', id: C, reason: 'gone' }] },
+      ],
+      [
+        'storage lost when STOPPED already → unchanged, no event',
+        cluster,
+        record({ status: { type: 'STOPPED', reason: 'earlier' } }),
+        readInput({ reads: undefined, storageLost: 'gone' }),
+        { status: { type: 'STOPPED', reason: 'earlier' } },
+        { behind: undefined, events: [] },
+      ],
       [
         'missing cursor → STOPPED (drops scan and dirty)',
         cluster,
@@ -287,17 +329,17 @@ describe('consumerAfter', () => {
         { behind: undefined, events: [] },
       ],
     ])('%s', (_, info, before, input, expectedRecord, expectedMeta) => {
-      const step = consumerAfter(before, info, input, timings);
+      const step = afterRead(before, info, input, timings);
       expect(step.record).toMatchObject(expectedRecord);
-      expect(step.behind).toBe(expectedMeta.behind);
+      expect(step.searchFrom).toBe(expectedMeta.behind);
       if (expectedMeta.events !== undefined) {
-        expect(step.events).toEqual(expectedMeta.events);
+        expect(step.events ?? []).toEqual(expectedMeta.events);
       }
     });
 
     it('emits consumerStuck once per noProgressWarning interval while failing or hung', () => {
       const later = timings.noProgressWarning + 1;
-      const first = consumerAfter(
+      const first = afterRead(
         record({ attempts: 2, lastProgressAt: 0 }),
         cluster,
         readInput({ reads: undefined, now: later }),
@@ -306,13 +348,13 @@ describe('consumerAfter', () => {
       expect(first.events).toEqual([{ type: 'consumerStuck', id: C }]);
       expect(first.record.warnedAt).toBe(later);
 
-      const again = consumerAfter(
+      const again = afterRead(
         first.record,
         cluster,
         readInput({ reads: undefined, now: later + 1 }),
         timings
       );
-      expect(again.events).toEqual([]);
+      expect(again.events ?? []).toEqual([]);
     });
   });
 
@@ -323,61 +365,56 @@ describe('consumerAfter', () => {
       ...Array.from({ length: PAGE_SIZE - 1 }, (_, i) => event(6 + i)),
     ];
 
-    it.each<[string, ConsumerInfo, ConsumerRecord, ConsumerInput, Partial<ConsumerRecord>]>([
+    it.each<[string, SearchInput, Partial<ConsumerRecord>, unknown]>([
       [
-        'fence > start → LOSING(start+1..fence)',
-        cluster,
-        ready,
+        'fence > start → work: report start+1..fence lost',
         searchInput({ fence: 6 }),
+        { scan: scanAt(4) },
         {
-          status: {
-            type: 'LOSING',
-            indexUuid: 'u1',
-            lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
-          },
+          kind: 'lost',
+          id: C,
+          indexUuid: 'u1',
+          lost: { reason: 'retention', fromSeqNo: 5, toSeqNo: 6 },
         },
       ],
       [
-        'fence <= start with events on short page → DELIVERING through checkpoint',
-        cluster,
-        ready,
+        'events on a short page → work through the checkpoint',
         searchInput({ fence: 4 }),
+        { scan: scanAt(4) },
         {
-          status: {
-            type: 'DELIVERING',
-            indexUuid: 'u1',
-            events: [event(5), event(7)],
-            scannedTo: 10,
-            attempt: 2,
-          },
+          kind: 'events',
+          id: C,
+          indexUuid: 'u1',
+          events: [event(5), event(7)],
+          scannedTo: 10,
+          attempt: 2,
         },
       ],
       [
-        'events on full page → DELIVERING through last event seqNo',
-        cluster,
-        ready,
+        'events on a full page → work through the last event',
         searchInput({ page: fullPage }),
+        { scan: scanAt(4) },
         {
-          status: {
-            type: 'DELIVERING',
-            indexUuid: 'u1',
-            events: fullPage,
-            scannedTo: 4 + PAGE_SIZE,
-            attempt: 2,
-          },
+          kind: 'events',
+          id: C,
+          indexUuid: 'u1',
+          events: fullPage,
+          scannedTo: 4 + PAGE_SIZE,
+          attempt: 2,
         },
       ],
       [
-        'no events for this topic on page → READY, scanned through page end',
-        cluster,
-        ready,
+        'no events for this topic on the page → scanned through the page end',
         searchInput({ page: [event(5, 'other')] }),
         { status: { type: 'READY' }, scan: scanAt(10) },
+        undefined,
       ],
-    ])('%s', (_, info, before, input, expected) => {
-      const step = consumerAfter(before, info, input, timings);
-      expect(step.record).toMatchObject(expected);
-      expect(step.events).toEqual([]);
+    ])('%s', (_, input, expectedRecord, expectedWork) => {
+      const step = afterSearch(ready, cluster, input);
+      expect(step.record).toMatchObject(expectedRecord);
+      expect(step.record.status).toEqual({ type: 'READY' });
+      expect(step.work).toEqual(expectedWork);
+      expect(step.events).toBeUndefined();
     });
   });
 
@@ -457,34 +494,35 @@ describe('consumerAfter', () => {
         ],
       ],
       [
-        'none → READY, progress and attempts unchanged',
-        record({
-          scan: scanAt(4),
-          attempts: 2,
-          status: {
-            type: 'DELIVERING',
-            indexUuid: 'u1',
-            events: [event(5)],
-            scannedTo: 10,
-            attempt: 3,
-          },
-        }),
+        'nothing invoked → unchanged',
+        record({ scan: scanAt(4), attempts: 2 }),
         { type: 'none', id: C },
         { status: { type: 'READY' }, scan: scanAt(4), attempts: 2 },
         [],
       ],
     ])('%s', (_, rec, outcome, expectedRecord, expectedEvents) => {
-      const step = consumerAfter(rec, cluster, deliverInput(outcome), timings);
+      const step = afterDeliver(rec, cluster, outcome, { now: NOW, sample: 0.5 }, timings);
       expect(step.record).toMatchObject(expectedRecord);
-      expect(step.events).toEqual(expectedEvents);
+      expect(step.events ?? []).toEqual(expectedEvents);
+    });
+
+    it('is only given a READY consumer', () => {
+      const backoff = record({ attempts: 1, status: { type: 'BACKOFF', until: NOW } });
+      const outcome: Outcome = { type: 'none', id: C };
+      expect(() =>
+        afterDeliver(backoff, cluster, outcome, { now: NOW, sample: 0.5 }, timings)
+      ).toThrow(/work for a consumer in BACKOFF/);
     });
 
     it('varies retry delay with the jitter sample', () => {
       const outcome: Outcome = { type: 'failed', id: C, failure };
-      const low = consumerAfter(before, cluster, deliverInput(outcome, 0.1), timings);
-      const high = consumerAfter(before, cluster, deliverInput(outcome, 0.9), timings);
-      expect(low.events[0]).toMatchObject({ type: 'consumerFailed', failure: { delay: 2_000 } });
-      expect(high.events[0]).toMatchObject({ type: 'consumerFailed', failure: { delay: 18_000 } });
+      const low = afterDeliver(before, cluster, outcome, { now: NOW, sample: 0.1 }, timings);
+      const high = afterDeliver(before, cluster, outcome, { now: NOW, sample: 0.9 }, timings);
+      expect(low.events?.[0]).toMatchObject({ type: 'consumerFailed', failure: { delay: 2_000 } });
+      expect(high.events?.[0]).toMatchObject({
+        type: 'consumerFailed',
+        failure: { delay: 18_000 },
+      });
     });
   });
 
@@ -556,14 +594,14 @@ describe('consumerAfter', () => {
         [],
       ],
     ])('%s', (_, info, rec, write, expectedRecord, expectedEvents) => {
-      const step = consumerAfter(rec, info, commitInput(write), timings);
+      const step = afterCommit(rec, info, write, NOW);
       expect(step.record).toMatchObject(expectedRecord);
-      expect(step.events).toEqual(expectedEvents);
+      expect(step.events ?? []).toEqual(expectedEvents);
     });
   });
 });
 
-describe('batch helpers', () => {
+describe('helpers', () => {
   it('readableIds filters by admission, settlement, and backoff expiry', () => {
     const hung = record({ status: { type: 'HUNG', since: 0, until: 50 } });
     const backoff = record({ status: { type: 'BACKOFF', until: 101 } });
