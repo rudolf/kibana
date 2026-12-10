@@ -11,7 +11,12 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { mockCoreContext } from '@kbn/core-base-server-mocks';
 import { createTestEnv, getEnvOptions } from '@kbn/config-mocks';
 import { defineTopic, PUBSUB_MAX_ID_LENGTH } from '@kbn/core-pubsub-server';
-import type { PubSubEvent, PubSubEventInit, Topic } from '@kbn/core-pubsub-server';
+import type {
+  PubSubEvent,
+  PubSubEventInit,
+  PubSubSubscription,
+  Topic,
+} from '@kbn/core-pubsub-server';
 import { loggerMock } from '@kbn/logging-mocks';
 import { scopeConsumerName } from './consumer_name';
 import type { InternalPubSubStart } from './internal_contracts';
@@ -569,7 +574,7 @@ describe('PubSubEvent shape', () => {
     return { service, topic, received, subscribe };
   };
 
-  it('resolves with the id and acceptedAt, and delivers the producer event plus topic and acceptedAt', async () => {
+  it('resolves with the id and acceptedAt, and delivers the producer event plus topic, publisher and acceptedAt', async () => {
     const { service, topic, received, subscribe } = createHarness();
     subscribe('sync');
     const { publish } = service.start();
@@ -585,6 +590,7 @@ describe('PubSubEvent shape', () => {
     expect(event).toEqual({
       id: 'order-42:v7',
       topic: 'orders',
+      publisher: PLUGIN,
       data,
       acceptedAt: result.acceptedAt,
     });
@@ -672,5 +678,52 @@ describe('JSON round-trip check', () => {
     await flushDispatch();
 
     expect(received[0].data).toEqual({ secret: 'prod', createdAt: '1970-01-01T00:00:00.000Z' });
+  });
+});
+
+describe('PubSubService durable options', () => {
+  const createService = () => new PubSubService(mockCoreContext.create());
+  const orders = defineTopic<OrdersSecretTopic>('orders');
+
+  const startWith = (
+    durable: boolean,
+    subscription: Partial<PubSubSubscription<{ secret: string }>>
+  ) => {
+    const service = createService();
+    const setup = service.setup();
+    setup.registerTopic(PLUGIN, orders, { durable });
+    setup.subscribe(PLUGIN, orders, { consumer: 'sync', handler: () => {}, ...subscription });
+    return () => service.start();
+  };
+
+  it('requires scope on a durable topic, at start', () => {
+    expect(startWith(true, {})).toThrow(/must set scope to "cluster" or "node"/);
+    expect(startWith(true, { scope: 'cluster' })).not.toThrow();
+    expect(startWith(true, { scope: 'node', onHistoryLost: () => {} })).not.toThrow();
+  });
+
+  it('rejects scope and onHistoryLost on a non-durable topic, at start', () => {
+    expect(startWith(false, { scope: 'node' })).toThrow(
+      /sets scope, but topic "orders" is not durable/
+    );
+    expect(startWith(false, { onHistoryLost: () => {} })).toThrow(
+      /sets onHistoryLost, but topic "orders" is not durable/
+    );
+  });
+
+  it('rejects publishing on a durable topic when durable pubsub is disabled (kill switch)', async () => {
+    const service = createService();
+    const setup = service.setup();
+    setup.registerTopic(PLUGIN, orders, { durable: true });
+    const handler = jest.fn();
+    setup.subscribe(PLUGIN, orders, { consumer: 'node', handler, scope: 'node' });
+    setup.subscribe(PLUGIN, orders, { consumer: 'cluster', handler, scope: 'cluster' });
+    const { publish } = service.start();
+
+    await expect(publish(PLUGIN, orders, { id: nextId(), data: { secret: 's' } })).rejects.toThrow(
+      /durable pubsub is not available/
+    );
+    await flushDispatch();
+    expect(handler).not.toHaveBeenCalled();
   });
 });

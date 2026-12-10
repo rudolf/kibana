@@ -9,7 +9,10 @@
 
 import type { Clock } from './state_action_machine';
 
-/** `sleep` advances the clock by the requested duration; `advance` lets a fake action take time. */
+/**
+ * Virtual time for running state-action machines in tests and simulations. `sleep` advances the
+ * clock by the requested duration; `advance` lets a fake action take time.
+ */
 export interface VirtualClock extends Clock {
   readonly advance: (duration: number) => void;
 }
