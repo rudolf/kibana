@@ -189,6 +189,7 @@ export const afterRead = (
     events.push({ type: 'consumerStuck', id: info.id });
     record = { ...record, warnedAt: now };
   }
+  // HUNG and its invocation settled → BACKOFF, before readability is decided.
   record = settle(record, settled);
 
   // STOPPED is final.
