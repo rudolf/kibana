@@ -10,7 +10,7 @@
 import type { ElasticsearchClient } from '@kbn/core-elasticsearch-server';
 import type { Logger } from '@kbn/logging';
 import type { PubSubHistoryLostHandler, PubSubScope } from '@kbn/core-pubsub-server';
-import { realClock, run, type StateActionMachine, type Step } from '@kbn/core-base-server-internal';
+import { realClock, run, type StateActionMachine } from '@kbn/core-base-server-internal';
 import {
   CLEANUP_KEY,
   durableKey,
@@ -126,8 +126,8 @@ export class DurableRuntime {
     });
     const machine = startupMachine(io, START_ATTEMPTS);
     let state: StartupState = machine.initialState;
-    await this.drive('startup', machine, this.stopping.signal, (step) => {
-      state = step.state;
+    await this.drive('startup', machine, this.stopping.signal, (next) => {
+      state = next;
     });
     if (state.controlState !== 'ACTIVE') return false;
     this.startBackground(state.start);
@@ -163,7 +163,7 @@ export class DurableRuntime {
         onAck: (version) => (this.nodeDoc = version),
       });
       const machine = membershipMachine(io, { kibanaUuid, timings });
-      this.membershipRun = this.drive('membership', machine, signal, ({ state }) => {
+      this.membershipRun = this.drive('membership', machine, signal, (state) => {
         // Each step's state is visible to `owns` at once: a view before its heartbeat is sent.
         this.membership = state;
         this.wake.wake();
@@ -245,8 +245,8 @@ export class DurableRuntime {
       'consumption',
       consumptionMachine(io, config, this.consumers),
       undefined,
-      (step) => {
-        this.consumers = step.state.consumers;
+      (state) => {
+        this.consumers = state.consumers;
       }
     );
   }
@@ -264,17 +264,16 @@ export class DurableRuntime {
     name: string,
     machine: StateActionMachine<S, R, readonly E[]>,
     signal: AbortSignal | undefined,
-    onStep: (step: Step<S, readonly E[]>) => void
+    onState: (state: S) => void
   ): Promise<void> {
     const { clock, logger } = this.options;
     const driverClock = { now: () => clock.monotonic(), sleep };
     try {
-      for await (const step of run(machine, driverClock, signal)) {
+      for await (const { state, event } of run(machine, driverClock, signal)) {
         // The initial step only reports the initial state.
-        if (!Array.isArray(step.event)) continue;
-        const { state, event, wait } = step;
+        if (!Array.isArray(event)) continue;
         try {
-          onStep({ state, event, wait });
+          onState(state);
           this.logEvents(event);
         } catch (error) {
           logger.error(`Pubsub ${name} step failed: ${errorMessage(error)}`);
