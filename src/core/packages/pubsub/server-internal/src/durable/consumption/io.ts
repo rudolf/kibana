@@ -53,7 +53,7 @@ export interface WaitOutcome {
 
 /** What READ sampled: admission and settlement first, then the reads. */
 interface ReadFacts {
-  /** Cluster-scope keys this node is admitted for now. */
+  /** The keys this node is admitted for now (node scope always). */
   readonly admitted: ReadonlySet<string>;
   /** HUNG keys whose invocation has settled. */
   readonly settled: ReadonlySet<string>;
@@ -135,7 +135,7 @@ export interface ConsumptionIODeps {
   readonly stop: AbortSignal;
   readonly now: () => number;
   readonly random: () => number;
-  /** Cluster-scope keys this node is admitted for now (membership's `owns`). */
+  /** The keys this node is admitted for now: node scope always, cluster scope by `owns`. */
   readonly admitted: () => ReadonlySet<string>;
   /** HUNG keys whose invocation has settled. */
   readonly settled: () => ReadonlySet<string>;

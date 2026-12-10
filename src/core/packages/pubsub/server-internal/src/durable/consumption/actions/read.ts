@@ -19,7 +19,7 @@ export interface ReadActionDeps {
   readonly client: ElasticsearchClient;
   readonly config: ConsumptionConfig;
   readonly now: () => number;
-  /** Cluster-scope keys this node is admitted for now (membership's `owns`). */
+  /** The keys this node is admitted for now: node scope always, cluster scope by `owns`. */
   readonly admitted: () => ReadonlySet<string>;
   /** HUNG keys whose invocation has settled. */
   readonly settled: () => ReadonlySet<string>;

@@ -210,7 +210,7 @@ export class DurableRuntime {
       ...deliverLimits(timings),
       now,
       sleep,
-      admitted: (id: string) => this.specs.get(id)?.scope === 'node' || this.owns(id),
+      admitted: (id: string) => this.admitted(id),
       stop,
       abandon: this.abandon.signal,
       onHung: this.settlements.track,
@@ -223,7 +223,7 @@ export class DurableRuntime {
       stop,
       now,
       random: () => clock.random(),
-      admitted: () => new Set([...this.infos.keys()].filter((id) => this.owns(id))),
+      admitted: () => this.admittedIds(),
       settled: () => this.settlements.settled(this.infos.keys()),
       deliver: (work) => deliver(handlers, work),
     });
@@ -247,7 +247,7 @@ export class DurableRuntime {
   }
 
   private async cleanup(): Promise<void> {
-    if (!this.owns(CLEANUP_KEY)) return;
+    if (!this.admitted(CLEANUP_KEY)) return;
     const { client, logger, clock, retention, timings } = this.options;
     const budget = timings.cleanupBudget;
     const { deleted, stopped } = await runCleanup({ client, logger, clock, retention, budget });
@@ -279,10 +279,20 @@ export class DurableRuntime {
     }
   }
 
-  private owns(key: string): boolean {
+  /**
+   * Whether this node may start new work for `key` now (`Handoff.tla`: Admitted): a node-scope
+   * key always; a cluster-scope key, and cleanup, while this node owns it (§4).
+   */
+  private admitted(key: string): boolean {
+    if (this.infos.get(key)?.cluster === false) return true;
     const { kibanaUuid, timings, clock } = this.options;
     const now = clock.monotonic();
     return owns(this.membership, key, this.advertisedKeys(), now, { kibanaUuid, timings });
+  }
+
+  /** The consumer keys this node may start new work for now. */
+  private admittedIds(): ReadonlySet<string> {
+    return new Set([...this.infos.keys()].filter((id) => this.admitted(id)));
   }
 
   /** Cleanup and the cluster-scope keys offered; a key hung past the grace is withdrawn. */
