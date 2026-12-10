@@ -83,6 +83,22 @@ describe('durable pubsub ownership and failover', () => {
     }
   };
 
+  it('loses nothing across a graceful restart', async () => {
+    const log: Delivery[] = [];
+    const publisher = node({ name: 'p', subscriptions: [], backgroundTasks: false });
+    const a = node({ name: 'a', subscriptions: [recordingSubscription('a', 'test.c', log)] });
+    await startAll(publisher, a);
+    for (const id of range(10)) await publish(publisher, id);
+    await waitFor(() => idsOf(log, 'test.c').length >= 10);
+    await a.runtime.stop();
+
+    for (const id of range(10, 'f')) await publish(publisher, id);
+    const a2 = node({ name: 'a2', subscriptions: [recordingSubscription('a2', 'test.c', log)] });
+    await startAll(a2);
+    await waitFor(() => idsOf(log, 'test.c', 'a2').length >= 10);
+    expect(idsOf(log, 'test.c', 'a2')).toEqual(range(10, 'f'));
+  });
+
   it('fails over a key whose owner dies mid-handler, without loss', async () => {
     const log: Delivery[] = [];
     const owner = ownerOf('test.c', ['a', 'b']);
